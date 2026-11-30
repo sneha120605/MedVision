@@ -40,7 +40,7 @@ export default function AuthPages({ mode }) {
   const isRegister = mode === 'register';
 
   // ---------------------------------------
-  // 1. REGISTRATION FORM SUBMISSION
+  // 1. REGISTRATION / LOGIN FORM SUBMISSION
   // ---------------------------------------
 
   async function handleSubmit(event) {
@@ -59,6 +59,7 @@ export default function AuthPages({ mode }) {
       password: formData.get('password')
     };
 
+    // Add registration-specific information
     if (isRegister) {
       data.name = formData.get('name').trim();
 
@@ -69,44 +70,46 @@ export default function AuthPages({ mode }) {
     }
 
     try {
-      if (!isRegister) {
-        setError(
-          'Login API is not connected yet. Registration is available.'
-        );
-        return;
-      }
+      // Registration and login use different endpoints
+      const endpoint = isRegister
+        ? `/register/${role}`
+        : '/login';
 
-      const response = await fetch(
-        `${API_URL}/register/${role}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-          },
-          body: JSON.stringify(data)
-        }
-      );
+      const response = await fetch(`${API_URL}${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        body: JSON.stringify(data)
+      });
 
       const result = await response.json();
 
       if (!response.ok) {
         throw new Error(
-          result.detail || 'Registration failed. Please try again.'
+          result.detail || 'Request failed. Please try again.'
         );
       }
 
-      // Backend has sent OTP
+      // Backend has sent OTP to the user's email
       if (result.otp_sent) {
-        setPendingEmail(result.email);
+        setPendingEmail(result.email || data.email);
         setOtp('');
         setOtpStep(true);
 
-        setSuccess('Verification OTP sent successfully!');
+        setSuccess(
+          isRegister
+            ? 'Registration OTP sent successfully!'
+            : 'Login security OTP sent successfully!'
+        );
+
         return;
       }
 
-      throw new Error('OTP could not be sent. Please try again.');
+      throw new Error(
+        'OTP could not be sent. Please try again.'
+      );
 
     } catch (err) {
       setError(
@@ -118,7 +121,7 @@ export default function AuthPages({ mode }) {
   }
 
   // ---------------------------------------
-  // 2. VERIFY OTP
+  // 2. VERIFY REGISTRATION / LOGIN OTP
   // ---------------------------------------
 
   async function handleVerifyOTP(event) {
@@ -129,20 +132,22 @@ export default function AuthPages({ mode }) {
     setSuccess('');
 
     try {
-      const response = await fetch(
-        `${API_URL}/verify-registration-otp`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-          },
-          body: JSON.stringify({
-            email: pendingEmail,
-            otp: otp
-          })
-        }
-      );
+      // Different verification endpoints
+      const endpoint = isRegister
+        ? '/verify-registration-otp'
+        : '/verify-login-otp';
+
+      const response = await fetch(`${API_URL}${endpoint}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        body: JSON.stringify({
+          email: pendingEmail,
+          otp: otp
+        })
+      });
 
       const result = await response.json();
 
@@ -152,13 +157,44 @@ export default function AuthPages({ mode }) {
         );
       }
 
-      if (!result.email_verified) {
-        throw new Error('Email verification was unsuccessful.');
+      // Registration verification
+      if (isRegister) {
+        if (!result.email_verified) {
+          throw new Error(
+            'Email verification was unsuccessful.'
+          );
+        }
+
+        setSuccess(
+          'Email verified! Your account has been created successfully.'
+        );
       }
 
-      setSuccess(
-        'Email verified! Your account has been created successfully.'
-      );
+      // Existing user login verification
+      else {
+        if (!result.access_token) {
+          throw new Error(
+            'Login token was not received from the server.'
+          );
+        }
+
+        // Store JWT token for authenticated API requests
+        sessionStorage.setItem(
+          'medvision_token',
+          result.access_token
+        );
+
+        setSuccess(
+          'Login successful! Welcome to MedVision.'
+        );
+      }
+
+      // Navigate to the correct portal
+      if (!result.role) {
+        throw new Error(
+          'Account role was not received from the server.'
+        );
+      }
 
       setTimeout(() => {
         navigate(`/${result.role}`);
@@ -174,7 +210,19 @@ export default function AuthPages({ mode }) {
   }
 
   // ---------------------------------------
-  // 3. MAIN UI
+  // 3. BACK TO FORM
+  // ---------------------------------------
+
+  function handleBackFromOTP() {
+    setOtpStep(false);
+    setOtp('');
+    setError('');
+    setSuccess('');
+    setPendingEmail('');
+  }
+
+  // ---------------------------------------
+  // 4. MAIN UI
   // ---------------------------------------
 
   return (
@@ -203,7 +251,9 @@ export default function AuthPages({ mode }) {
             MEDICAL IMAGING, WITH PURPOSE
           </p>
 
-          <h1>A thoughtful workspace for better research.</h1>
+          <h1>
+            A thoughtful workspace for better research.
+          </h1>
 
           <p className="auth-story-copy">
             Explore a privacy-first medical imaging platform
@@ -233,11 +283,10 @@ export default function AuthPages({ mode }) {
         </div>
 
         <p className="auth-story-footer">
-          Educational and research prototype · Not a diagnostic service
+          Educational and research prototype • Not a diagnostic service
         </p>
 
       </section>
-
 
       {/* RIGHT SIDE */}
 
@@ -249,32 +298,43 @@ export default function AuthPages({ mode }) {
             <Activity size={20} /> MedVision
           </div>
 
-
           {/* OTP VERIFICATION SCREEN */}
 
-          {isRegister && otpStep ? (
+          {otpStep ? (
 
             <>
 
               <div className="auth-form-heading">
 
                 <div className="auth-story-icon">
-                  <Mail size={25} />
+                  {isRegister
+                    ? <Mail size={25} />
+                    : <KeyRound size={25} />
+                  }
                 </div>
 
                 <p className="auth-eyebrow">
-                  EMAIL VERIFICATION
+                  {isRegister
+                    ? 'EMAIL VERIFICATION'
+                    : 'TWO-FACTOR AUTHENTICATION'
+                  }
                 </p>
 
-                <h2>Verify your email address</h2>
+                <h2>
+                  {isRegister
+                    ? 'Verify your email address'
+                    : 'Verify your login'
+                  }
+                </h2>
 
                 <p>
-                  We've sent a 6-digit verification code to
-                  your registered email address.
+                  {isRegister
+                    ? "We've sent a 6-digit verification code to your registered email address."
+                    : "We've sent a 6-digit security code to your registered email address. Enter it to complete login."
+                  }
                 </p>
 
               </div>
-
 
               <div className="auth-demo-note">
                 <ShieldCheck size={17} />
@@ -284,7 +344,6 @@ export default function AuthPages({ mode }) {
                   {' '}Your OTP is valid for 5 minutes.
                 </span>
               </div>
-
 
               <div className="auth-form">
 
@@ -322,7 +381,6 @@ export default function AuthPages({ mode }) {
                     />
                   </label>
 
-
                   {error && (
                     <p className="auth-error" role="alert">
                       {error}
@@ -336,7 +394,6 @@ export default function AuthPages({ mode }) {
                     </p>
                   )}
 
-
                   <button
                     className="auth-submit"
                     type="submit"
@@ -344,7 +401,8 @@ export default function AuthPages({ mode }) {
                   >
                     {loading
                       ? 'Verifying...'
-                      : 'Verify OTP'}
+                      : 'Verify OTP'
+                    }
 
                     <ArrowRight size={17} />
                   </button>
@@ -360,15 +418,14 @@ export default function AuthPages({ mode }) {
                     border: 'none',
                     cursor: 'pointer'
                   }}
-                  onClick={() => {
-                    setOtpStep(false);
-                    setOtp('');
-                    setError('');
-                    setSuccess('');
-                  }}
+                  onClick={handleBackFromOTP}
                 >
                   <ArrowLeft size={16} />
-                  Back to registration
+
+                  {isRegister
+                    ? 'Back to registration'
+                    : 'Back to login'
+                  }
                 </button>
 
               </div>
@@ -390,17 +447,18 @@ export default function AuthPages({ mode }) {
                 <h2>
                   {isRegister
                     ? 'Create your workspace'
-                    : 'Sign in to MedVision'}
+                    : 'Sign in to MedVision'
+                  }
                 </h2>
 
                 <p>
                   {isRegister
                     ? 'Choose how you plan to use the platform.'
-                    : 'Select your account type to continue.'}
+                    : 'Select your account type to continue.'
+                  }
                 </p>
 
               </div>
-
 
               <div
                 className="auth-role-picker"
@@ -425,7 +483,6 @@ export default function AuthPages({ mode }) {
                   </span>
                 </button>
 
-
                 <button
                   type="button"
                   className={role === 'researcher' ? 'selected' : ''}
@@ -445,25 +502,39 @@ export default function AuthPages({ mode }) {
 
               </div>
 
-
               <div className="auth-demo-note">
                 <ShieldCheck size={17} />
 
                 <span>
-                  <strong>Secure registration.</strong>
-                  {' '}Your account details will be saved according
-                  to your selected role.
+                  <strong>
+                    {isRegister
+                      ? 'Secure registration.'
+                      : 'Secure login.'
+                    }
+                  </strong>
+
+                  {' '}
+
+                  {isRegister
+                    ? 'Your account details will be saved according to your selected role.'
+                    : 'Your identity will be verified using an email OTP.'
+                  }
                 </span>
               </div>
 
+              <form
+                className="auth-form"
+                onSubmit={handleSubmit}
+              >
 
-              <form className="auth-form" onSubmit={handleSubmit}>
+                {/* NAME - REGISTRATION ONLY */}
 
                 {isRegister && (
                   <label>
                     {role === 'patient'
                       ? 'Your name'
-                      : 'Researcher name'}
+                      : 'Researcher name'
+                    }
 
                     <input
                       type="text"
@@ -475,6 +546,7 @@ export default function AuthPages({ mode }) {
                   </label>
                 )}
 
+                {/* EMAIL */}
 
                 <label>
                   Email address
@@ -488,11 +560,15 @@ export default function AuthPages({ mode }) {
                   />
                 </label>
 
+                {/* INSTITUTION - RESEARCHER ONLY */}
 
                 {isRegister && role === 'researcher' && (
                   <label>
                     Research institution
-                    <span className="auth-optional">(optional)</span>
+
+                    <span className="auth-optional">
+                      (optional)
+                    </span>
 
                     <input
                       type="text"
@@ -503,6 +579,7 @@ export default function AuthPages({ mode }) {
                   </label>
                 )}
 
+                {/* PASSWORD */}
 
                 <label>
                   Password
@@ -511,7 +588,9 @@ export default function AuthPages({ mode }) {
                     type="password"
                     name="password"
                     autoComplete={
-                      isRegister ? 'new-password' : 'current-password'
+                      isRegister
+                        ? 'new-password'
+                        : 'current-password'
                     }
                     placeholder="Enter your password"
                     minLength={isRegister ? 8 : 6}
@@ -519,22 +598,27 @@ export default function AuthPages({ mode }) {
                   />
                 </label>
 
+                {/* PATIENT CONSENT NOTE */}
 
                 {isRegister && role === 'patient' && (
                   <p className="auth-consent-note">
                     <LockKeyhole size={15} />
+
                     Research participation is optional and managed
                     separately. Creating an account does not grant
                     research access.
                   </p>
                 )}
 
+                {/* ERROR */}
 
                 {error && (
                   <p className="auth-error" role="alert">
                     {error}
                   </p>
                 )}
+
+                {/* SUCCESS */}
 
                 {success && (
                   <p className="auth-success" role="status">
@@ -543,6 +627,7 @@ export default function AuthPages({ mode }) {
                   </p>
                 )}
 
+                {/* SUBMIT */}
 
                 <button
                   className="auth-submit"
@@ -553,26 +638,31 @@ export default function AuthPages({ mode }) {
                     ? 'Please wait...'
                     : isRegister
                       ? `Create ${role} account`
-                      : `Continue as ${role}`}
+                      : `Continue as ${role}`
+                  }
 
                   <ArrowRight size={17} />
                 </button>
 
               </form>
 
+              {/* SWITCH LOGIN / REGISTER */}
 
               <p className="auth-switch">
                 {isRegister
                   ? 'Already have an account?'
-                  : 'New to MedVision?'}
+                  : 'New to MedVision?'
+                }
 
                 {' '}
 
                 <Link to={isRegister ? '/login' : '/register'}>
-                  {isRegister ? 'Sign in' : 'Create an account'}
+                  {isRegister
+                    ? 'Sign in'
+                    : 'Create an account'
+                  }
                 </Link>
               </p>
-
 
               <p className="auth-privacy-footnote">
                 Do not enter real patient details or upload private

@@ -21,3 +21,22 @@ node_modules/
 **/.env
 __pycache__/
 .venv/
+# Python virtual environments
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Medical MRI dataset
+medvision-model/datasets/
+
+# Trained model files
+medvision-model/models/*.keras
+medvision-model/models/*.h5
+
+# Environment secrets
+.env
+.env.*
+
+# Jupyter cache
+.ipynb_checkpoints/
