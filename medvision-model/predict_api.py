@@ -7,7 +7,18 @@ from PIL import Image
 from io import BytesIO
 
 app = FastAPI(title="MedVision AI Prediction API")
+from fastapi.middleware.cors import CORSMiddleware
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 # Model configuration
 MODEL_PATH = "models/medvision_brain_mri_finetuned.keras"
 IMAGE_SIZE = (224, 224)
