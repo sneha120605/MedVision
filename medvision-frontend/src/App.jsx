@@ -1,4 +1,5 @@
-import { Outlet, Route, Routes } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import MainLayout from './components/MainLayout';
 import PortalLayout from './components/PortalLayout';
 import About from './pages/About';
@@ -14,6 +15,27 @@ import NotFound from './pages/NotFound';
 import PortalPage from './pages/PortalPages';
 import ReportExplainer from './pages/ReportExplainer';
 import './App.css';
+
+function ProtectedPortal({ role }) {
+  const location = useLocation();
+  const [expired, setExpired] = useState(false);
+  const authorized = Boolean(
+    sessionStorage.getItem('medvision_token')
+    && sessionStorage.getItem('medvision_role') === role
+    && !expired
+  );
+
+  useEffect(() => {
+    const handleExpired = () => setExpired(true);
+    window.addEventListener('medvision:session-expired', handleExpired);
+    return () => window.removeEventListener('medvision:session-expired', handleExpired);
+  }, []);
+
+  if (!authorized) {
+    return <Navigate to={`/login?role=${role}`} replace state={{ from: location.pathname }} />;
+  }
+  return <PortalLayout role={role} />;
+}
 
 export default function App() {
   return (
@@ -33,11 +55,12 @@ export default function App() {
         <Route path="/contact" element={<Contact />} />
         <Route path="*" element={<NotFound />} />
       </Route>
-      <Route path="/patient" element={<PortalLayout role="patient" />}>
+      <Route path="/patient" element={<ProtectedPortal role="patient" />}>
         <Route index element={<PortalPage role="patient" pageId="dashboard" />} />
-        <Route path="upload-mri" element={<PortalPage role="patient" pageId="upload-mri" />} />
-        <Route path="image-analysis" element={<PortalPage role="patient" pageId="image-analysis" />} />
+        <Route path="upload-mri" element={<ImageAnalysis />} />
+        <Route path="image-analysis" element={<ImageAnalysis />} />
         <Route path="analysis-results" element={<PortalPage role="patient" pageId="analysis-results" />} />
+        <Route path="analysis-results/:analysisId" element={<PortalPage role="patient" pageId="analysis-results" />} />
         <Route path="analysis-history" element={<PortalPage role="patient" pageId="analysis-history" />} />
         <Route path="previous-reports" element={<PortalPage role="patient" pageId="previous-reports" />} />
         <Route path="research-consent" element={<PortalPage role="patient" pageId="research-consent" />} />
@@ -45,7 +68,7 @@ export default function App() {
         <Route path="settings" element={<PortalPage role="patient" pageId="settings" />} />
         <Route path="*" element={<PortalPage role="patient" pageId="not-found" />} />
       </Route>
-      <Route path="/researcher" element={<PortalLayout role="researcher" />}>
+      <Route path="/researcher" element={<ProtectedPortal role="researcher" />}>
         <Route index element={<PortalPage role="researcher" pageId="dashboard" />} />
         <Route path="overview" element={<PortalPage role="researcher" pageId="overview" />} />
         <Route path="approved-dataset" element={<PortalPage role="researcher" pageId="approved-dataset" />} />

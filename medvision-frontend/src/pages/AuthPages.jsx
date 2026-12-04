@@ -15,8 +15,7 @@ import {
 
 import { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-
-const API_URL = 'http://127.0.0.1:8000';
+import { apiRequest } from '../lib/api';
 
 export default function AuthPages({ mode }) {
   const [searchParams] = useSearchParams();
@@ -75,22 +74,10 @@ export default function AuthPages({ mode }) {
         ? `/register/${role}`
         : '/login';
 
-      const response = await fetch(`${API_URL}${endpoint}`, {
+      const result = await apiRequest(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        },
-        body: JSON.stringify(data)
+        body: JSON.stringify(data),
       });
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          result.detail || 'Request failed. Please try again.'
-        );
-      }
 
       // Backend has sent OTP to the user's email
       if (result.otp_sent) {
@@ -137,24 +124,16 @@ export default function AuthPages({ mode }) {
         ? '/verify-registration-otp'
         : '/verify-login-otp';
 
-      const response = await fetch(`${API_URL}${endpoint}`, {
+      const result = await apiRequest(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json'
-        },
         body: JSON.stringify({
           email: pendingEmail,
           otp: otp
-        })
+        }),
       });
 
-      const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          result.detail || 'OTP verification failed.'
-        );
+      if (!result.role || !['patient', 'researcher'].includes(result.role)) {
+        throw new Error('Account role was not received from the server.');
       }
 
       // Registration verification
@@ -178,26 +157,24 @@ export default function AuthPages({ mode }) {
           );
         }
 
-        // Store JWT token for authenticated API requests
+        // Store the short-lived session token for authenticated API requests.
         sessionStorage.setItem(
           'medvision_token',
           result.access_token
         );
+        sessionStorage.setItem('medvision_role', result.role);
 
         setSuccess(
           'Login successful! Welcome to MedVision.'
         );
       }
 
-      // Navigate to the correct portal
-      if (!result.role) {
-        throw new Error(
-          'Account role was not received from the server.'
-        );
-      }
-
       setTimeout(() => {
-        navigate(`/${result.role}`);
+        if (isRegister) {
+          navigate(`/login?role=${result.role}`, { replace: true });
+        } else {
+          navigate(`/${result.role}`, { replace: true });
+        }
       }, 1500);
 
     } catch (err) {
@@ -593,7 +570,7 @@ export default function AuthPages({ mode }) {
                         : 'current-password'
                     }
                     placeholder="Enter your password"
-                    minLength={isRegister ? 8 : 6}
+                    minLength={8}
                     required
                   />
                 </label>
