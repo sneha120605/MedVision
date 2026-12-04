@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+pymongo[srv]
+python-dotenv
+email-validator
+pwdlib[argon2]
+python-jose[cryptography]
+python-multipart
+Pillow
+requests
+reportlab

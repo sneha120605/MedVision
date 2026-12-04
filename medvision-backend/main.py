@@ -2,6 +2,8 @@
 import os
 import secrets
 import smtplib
+import uuid
+from pathlib import Path
 
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -67,6 +69,20 @@ researcher_profiles_collection = db["researcher_profiles"]
 
 pending_registrations_collection = db["pending_registrations"]
 pending_logins_collection = db["pending_logins"]
+revoked_tokens_collection = db["revoked_tokens"]
+
+for collection_name in (
+    "mri_uploads",
+    "analysis_results",
+    "medical_reports",
+    "research_consents",
+    "audit_logs",
+):
+    db[collection_name].create_index([("patient_id", ASCENDING), ("created_at", -1)])
+
+db.analysis_results.create_index([("patient_id", ASCENDING), ("analysis_id", ASCENDING)], unique=True)
+db.research_consents.create_index([("consent", ASCENDING), ("status", ASCENDING), ("deidentified", ASCENDING), ("research_eligible", ASCENDING)])
+revoked_tokens_collection.create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
 
 
 # ==================================================
@@ -114,6 +130,20 @@ app = FastAPI(
     title="MedVision API",
     description="Backend API for MedVision",
     version="2.0.0"
+)
+
+storage_dir = Path(
+    os.getenv("MRI_STORAGE_DIR", str(Path(__file__).with_name("private_uploads")))
+).expanduser().resolve()
+storage_dir.mkdir(parents=True, exist_ok=True)
+app.state.db = db
+app.state.jwt_secret = JWT_SECRET_KEY
+app.state.jwt_algorithm = JWT_ALGORITHM
+app.state.password_hash = password_hash
+app.state.storage_dir = storage_dir
+app.state.prediction_api_url = os.getenv(
+    "PREDICTION_API_URL",
+    "http://127.0.0.1:8001/predict",
 )
 
 
@@ -749,6 +779,8 @@ def verify_login_otp(data: VerifyLoginOTP):
         "sub": str(user["_id"]),
         "email": email,
         "role": user["role"],
+        "jti": uuid.uuid4().hex,
+        "ver": user.get("auth_version", 0),
         "exp": token_expiry
     }
 
@@ -808,3 +840,8 @@ def health_check():
             status_code=503,
             detail="Database connection failed."
         )
+
+
+from patient_routes import router as patient_router
+
+app.include_router(patient_router)
