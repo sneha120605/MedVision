@@ -111,80 +111,67 @@ export default function AuthPages({ mode }) {
   // 2. VERIFY REGISTRATION / LOGIN OTP
   // ---------------------------------------
 
-  async function handleVerifyOTP(event) {
-    event.preventDefault();
+  
+async function handleVerifyOTP(event) {
+  event.preventDefault();
 
-    setLoading(true);
-    setError('');
-    setSuccess('');
+  setLoading(true);
+  setError('');
+  setSuccess('');
 
-    try {
-      // Different verification endpoints
-      const endpoint = isRegister
-        ? '/verify-registration-otp'
-        : '/verify-login-otp';
+  try {
+    const endpoint = isRegister
+      ? '/verify-registration-otp'
+      : '/verify-login-otp';
 
-      const result = await apiRequest(endpoint, {
-        method: 'POST',
-        body: JSON.stringify({
-          email: pendingEmail,
-          otp: otp
-        }),
-      });
+    const result = await apiRequest(endpoint, {
+      method: 'POST',
+      body: JSON.stringify({
+        email: pendingEmail,
+        otp: otp
+      }),
+    });
 
-      if (!result.role || !['patient', 'researcher'].includes(result.role)) {
-        throw new Error('Account role was not received from the server.');
-      }
-
-      // Registration verification
-      if (isRegister) {
-        if (!result.email_verified) {
-          throw new Error(
-            'Email verification was unsuccessful.'
-          );
-        }
-
-        setSuccess(
-          'Email verified! Your account has been created successfully.'
-        );
-      }
-
-      // Existing user login verification
-      else {
-        if (!result.access_token) {
-          throw new Error(
-            'Login token was not received from the server.'
-          );
-        }
-
-        // Store the short-lived session token for authenticated API requests.
-        sessionStorage.setItem(
-          'medvision_token',
-          result.access_token
-        );
-        sessionStorage.setItem('medvision_role', result.role);
-
-        setSuccess(
-          'Login successful! Welcome to MedVision.'
-        );
-      }
-
-      setTimeout(() => {
-        if (isRegister) {
-          navigate(`/login?role=${result.role}`, { replace: true });
-        } else {
-          navigate(`/${result.role}`, { replace: true });
-        }
-      }, 1500);
-
-    } catch (err) {
-      setError(
-        err.message || 'Unable to verify OTP. Please try again.'
-      );
-    } finally {
-      setLoading(false);
+    if (!result.role || !['patient', 'researcher'].includes(result.role)) {
+      throw new Error('Account role was not received from the server.');
     }
+
+    if (isRegister && !result.email_verified) {
+      throw new Error('Email verification was unsuccessful.');
+    }
+
+    if (!result.access_token) {
+      throw new Error(
+        isRegister
+          ? 'Registration token was not received from the server.'
+          : 'Login token was not received from the server.'
+      );
+    }
+
+    // Store token for both new and existing users
+    sessionStorage.setItem('medvision_token', result.access_token);
+    sessionStorage.setItem('medvision_role', result.role);
+
+    setSuccess(
+      isRegister
+        ? 'Email verified! Your account has been created successfully.'
+        : 'Login successful! Welcome to MedVision.'
+    );
+
+    // Redirect to the appropriate dashboard
+    setTimeout(() => {
+      navigate(`/${result.role}`, { replace: true });
+    }, 1500);
+
+  } catch (err) {
+    setError(
+      err.message || 'Unable to verify OTP. Please try again.'
+    );
+  } finally {
+    setLoading(false);
   }
+}
+
 
   // ---------------------------------------
   // 3. BACK TO FORM
@@ -316,10 +303,13 @@ export default function AuthPages({ mode }) {
               <div className="auth-demo-note">
                 <ShieldCheck size={17} />
 
-                <span>
-                  <strong>Check your inbox.</strong>
-                  {' '}Your OTP is valid for 5 minutes.
-                </span>
+               <span>
+  <strong>Check your inbox.</strong>
+  {' '}
+  {isRegister
+    ? 'Your registration OTP is valid for 5 minutes.'
+    : 'Your MFA code is valid for 5 minutes.'}
+</span>
               </div>
 
               <div className="auth-form">
@@ -337,13 +327,13 @@ export default function AuthPages({ mode }) {
                 <form onSubmit={handleVerifyOTP}>
 
                   <label>
-                    Enter 6-digit OTP
+                    {isRegister ? 'Enter 6-digit OTP' : 'Enter 6-digit MFA Code'}
 
                     <input
                       type="text"
                       inputMode="numeric"
                       autoComplete="one-time-code"
-                      placeholder="Enter your OTP"
+                      placeholder="Enter your MFA code"
                       value={otp}
                       onChange={(event) => {
                         const value = event.target.value
@@ -377,9 +367,11 @@ export default function AuthPages({ mode }) {
                     disabled={loading || otp.length !== 6}
                   >
                     {loading
-                      ? 'Verifying...'
-                      : 'Verify OTP'
-                    }
+  ? 'Verifying...'
+  : isRegister
+    ? 'Verify OTP'
+    : 'Verify MFA Code'
+}
 
                     <ArrowRight size={17} />
                   </button>

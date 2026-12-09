@@ -224,6 +224,34 @@ MedVision Team
     )
 
 
+def send_login_mfa_email(email: str, name: str, mfa_code: str):
+
+    subject = "MedVision - Login MFA Verification Code"
+
+    body = f"""
+Hello {name},
+
+Your MedVision login Multi-Factor Authentication (MFA) code is:
+
+{mfa_code}
+
+This code is valid for 5 minutes.
+
+Please do not share this code with anyone.
+
+If you did not attempt to log in, please ignore this email.
+
+Regards,
+MedVision Security Team
+"""
+
+    send_single_email(
+        email,
+        subject,
+        body
+    )
+
+
 # ==================================================
 # 9. REGISTRATION CONFIRMATION EMAILS
 # ==================================================
@@ -577,19 +605,45 @@ def verify_registration_otp(data: VerifyRegistrationOTP):
         "email": email
     })
 
+
     email_status = send_registration_emails(
         name=pending["name"],
         email=email,
         role=role
     )
 
+    # Generate JWT token for automatic login after registration
+    token_expiry = now + timedelta(
+        minutes=JWT_EXPIRE_MINUTES
+    )
+
+    token_payload = {
+        "sub": str(user_id),
+        "email": email,
+        "role": role,
+        "jti": uuid.uuid4().hex,
+        "ver": 0,
+        "exp": token_expiry
+    }
+
+    access_token = jwt.encode(
+        token_payload,
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM
+    )
+
     return {
         "message": "Email verified and registration completed successfully.",
         "email_verified": True,
+        "access_token": access_token,
+        "token_type": "bearer",
         "role": role,
+        "email": email,
+        "expires_in": JWT_EXPIRE_MINUTES * 60,
         "user_email_sent": email_status["user_email_sent"],
         "admin_email_sent": email_status["admin_email_sent"]
     }
+
 
 
 # ==================================================
@@ -661,11 +715,11 @@ def login(data: LoginRequest):
 
     try:
 
-        send_otp_email(
-            email,
-            user.get("name", "User"),
-            otp
-        )
+        send_login_mfa_email(
+    email,
+    user.get("name", "User"),
+    otp
+)
 
     except Exception as error:
 
