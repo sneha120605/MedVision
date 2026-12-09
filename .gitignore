@@ -26,6 +26,7 @@ __pycache__/
 venv/
 __pycache__/
 *.pyc
+medvision-backend/private_uploads/
 
 # Medical MRI dataset
 medvision-model/datasets/
