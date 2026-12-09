@@ -111,6 +111,55 @@
   background: #5b86d9;
 }
 
+.portal-sidebar-user {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 9px;
+  margin: -10px 3px 18px;
+  padding: 8px 10px;
+  border: 1px solid #e8eef5;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.portal-sidebar-user-avatar {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  overflow: hidden;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 50%;
+  background: #e8f3fb;
+  color: #3e7698;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.portal-sidebar-user-details {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.portal-sidebar-user-details strong,
+.portal-sidebar-user-details small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.portal-sidebar-user-details strong {
+  color: #3e5b72;
+  font-size: 10px;
+}
+
+.portal-sidebar-user-details small {
+  color: #92a0af;
+  font-size: 8px;
+}
+
 .portal-nav {
   display: grid;
   gap: 25px;
@@ -290,6 +339,7 @@
   display: grid;
   width: 31px;
   height: 31px;
+  overflow: hidden;
   place-items: center;
   border-radius: 50%;
   background: #e8f3fb;
@@ -304,9 +354,13 @@
 }
 
 .portal-account-label {
+  max-width: 180px;
+  overflow: hidden;
   color: #5f7387;
   font-size: 10px;
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .portal-account-chevron {
@@ -3227,19 +3281,33 @@
 .portal-avatar-image {
   width: 100%;
   height: 100%;
+  border-radius: 50%;
   object-fit: cover;
 }
 
-.portal-file-button {
-  position: relative;
-  overflow: hidden;
+.portal-profile-picture-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
-.portal-file-button input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
+.portal-sidebar-user-avatar.portal-thumbnail-loading,
+.portal-sidebar-user-avatar.portal-thumbnail-error {
+  width: 30px;
+  height: 30px;
+}
+
+.portal-avatar.portal-thumbnail-loading,
+.portal-avatar.portal-thumbnail-error {
+  width: 31px;
+  height: 31px;
+}
+
+.portal-profile-avatar .portal-thumbnail-loading,
+.portal-profile-avatar .portal-thumbnail-error {
+  width: 65px;
+  height: 65px;
 }
 
 .portal-profile-form-grid,
@@ -3452,19 +3520,30 @@
   display: grid;
 }
 
+.portal-dashboard-upload-row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid #eef2f5;
+}
+
+.portal-dashboard-upload-row:last-child {
+  border-bottom: 0;
+}
+
 .portal-dashboard-upload {
   display: flex;
+  flex: 1;
   min-width: 0;
   align-items: center;
   gap: 11px;
   padding: 10px 4px;
-  border-bottom: 1px solid #eef2f5;
   color: inherit;
   text-decoration: none;
   transition: background .16s ease, transform .16s ease;
 }
 
-.portal-dashboard-upload:last-child,
 .portal-dashboard-analysis:last-child,
 .portal-dashboard-report:last-child {
   border-bottom: 0;
@@ -3474,6 +3553,77 @@
   border-radius: 8px;
   background: #f8fbfd;
   transform: translateX(2px);
+}
+
+.portal-dashboard-upload-actions {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.portal-dashboard-upload-actions > summary {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border-radius: 8px;
+  color: #7c90a4;
+  cursor: pointer;
+  list-style: none;
+}
+
+.portal-dashboard-upload-actions > summary::-webkit-details-marker {
+  display: none;
+}
+
+.portal-dashboard-upload-actions > summary::marker {
+  content: '';
+}
+
+.portal-dashboard-upload-actions > summary:hover,
+.portal-dashboard-upload-actions[open] > summary {
+  background: #f0f5fa;
+  color: var(--portal-blue);
+}
+
+.portal-upload-action-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  display: grid;
+  min-width: 160px;
+  padding: 5px;
+  border: 1px solid #e5edf3;
+  border-radius: 9px;
+  background: #fff;
+  box-shadow: 0 8px 24px #1936531c;
+}
+
+.portal-upload-action-menu a,
+.portal-upload-action-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #4b647b;
+  font: inherit;
+  font-size: 10px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.portal-upload-action-menu a:hover,
+.portal-upload-action-menu button:hover:not(:disabled) {
+  background: #f3f7fa;
+}
+
+.portal-upload-action-menu button:disabled {
+  color: #aab5bf;
+  cursor: not-allowed;
 }
 
 .portal-dashboard-thumbnail {
