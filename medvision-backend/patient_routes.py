@@ -32,6 +32,7 @@ logger = logging.getLogger("medvision.patient_api")
 router = APIRouter()
 bearer_scheme = HTTPBearer(auto_error=False)
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_AVATAR_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 CONSENT_VERSION = "1.0"
 ALLOWED_CLASSES = {"glioma", "meningioma", "pituitary", "notumor"}
@@ -131,8 +132,29 @@ def patient_id(user):
     return user["_id"]
 
 
+def claim_analysis_operation(db, scope, operation, statuses=None):
+    query = {**scope, "operation": {"$exists": False}}
+    if statuses is not None:
+        query["status"] = {"$in": statuses}
+    result = db.mri_uploads.update_one(
+        query,
+        {"$set": {"operation": operation}},
+    )
+    return result.modified_count == 1
+
+
+def release_analysis_operation(db, scope, operation, status=None):
+    update = {"$unset": {"operation": ""}}
+    if status is not None:
+        update["$set"] = {"status": status}
+    db.mri_uploads.update_one(
+        {**scope, "operation": operation},
+        update,
+    )
+
+
 def private_file(request: Request, key: str) -> Path:
-    if not re.fullmatch(r"[a-f0-9]{32}\.(?:png|jpg|pdf)", key):
+    if not re.fullmatch(r"[a-f0-9]{32}\.(?:png|jpg|webp|pdf)", key):
         raise HTTPException(status_code=404, detail="File not found.")
     path = (request.app.state.storage_dir / key).resolve()
     if path.parent != request.app.state.storage_dir.resolve() or not path.is_file():
@@ -192,9 +214,51 @@ def write_private_file(request: Request, key: str, contents: bytes):
 
 
 def private_file_path(request: Request, key: str) -> Path:
-    if not re.fullmatch(r"[a-f0-9]{32}\.(?:png|jpg|pdf)", key):
+    if not re.fullmatch(r"[a-f0-9]{32}\.(?:png|jpg|webp|pdf)", key):
         raise ValueError("Invalid generated storage key.")
     return request.app.state.storage_dir / key
+
+
+async def validate_and_sanitize_avatar(upload: UploadFile):
+    media_types = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
+    media_type = (upload.content_type or "").lower()
+    if media_type not in media_types:
+        raise HTTPException(status_code=415, detail="Upload a JPG, PNG, or WEBP profile image.")
+
+    contents = await upload.read(MAX_AVATAR_UPLOAD_BYTES + 1)
+    if not contents:
+        raise HTTPException(status_code=400, detail="The selected profile image is empty.")
+    if len(contents) > MAX_AVATAR_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Choose a profile image smaller than 5 MB.")
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", PILImage.DecompressionBombWarning)
+            source = PILImage.open(io.BytesIO(contents))
+            if source.format not in {"JPEG", "PNG", "WEBP"}:
+                raise HTTPException(status_code=415, detail="The uploaded file is not a supported profile image.")
+            if source.width * source.height > MAX_IMAGE_PIXELS:
+                raise HTTPException(status_code=413, detail="The profile image dimensions exceed the supported limit.")
+            if source.format != media_types[media_type]:
+                raise HTTPException(status_code=415, detail="The uploaded file type does not match its image data.")
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            output = io.BytesIO()
+            extension = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}[source.format]
+            if extension == "jpg":
+                image.save(output, format="JPEG", quality=95, optimize=True)
+            elif extension == "png":
+                image.save(output, format="PNG", optimize=True)
+            else:
+                image.save(output, format="WEBP", quality=90, method=6)
+    except HTTPException:
+        raise
+    except (PILImage.UnidentifiedImageError, PILImage.DecompressionBombError, PILImage.DecompressionBombWarning, OSError, ValueError):
+        raise HTTPException(status_code=400, detail="The uploaded file is not a valid, readable profile image.")
+
+    sanitized = output.getvalue()
+    if len(sanitized) > MAX_AVATAR_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="The processed profile image exceeds the 5 MB storage limit.")
+    return sanitized, extension
 
 
 def build_report(request: Request, analysis: dict, image_key: str, image_details: dict):
@@ -470,7 +534,6 @@ async def create_analysis(
         {"_id": analysis_id, "patient_id": patient_id(user)},
         {"$set": {key: value for key, value in analysis.items() if key != "_id"}},
     )
-    db.mri_uploads.update_one({"_id": analysis_id}, {"$set": {"status": "completed"}})
     audit_event(db, patient_id(user), "analysis.completed", analysis_id, {"predicted_class": analysis["predicted_class"]})
     upload_record["status"] = "completed"
     upload_record["image_details"] = image_details
@@ -488,7 +551,11 @@ async def create_analysis(
             "details": {},
             "created_at": utc_now(),
         })
-
+    finally:
+        db.mri_uploads.update_one(
+            {"_id": analysis_id, "patient_id": patient_id(user)},
+            {"$set": {"status": "completed"}},
+        )
     db.research_consents.update_one({"_id": analysis_id}, {"$set": {"analysis_id": analysis_id, "updated_at": utc_now()}})
     return {
         **public_analysis(analysis, upload_record, report),
@@ -666,6 +733,78 @@ def patient_analysis_detail(request: Request, analysis_id: str, user=Depends(req
     }
 
 
+@router.delete("/patient/analyses/{analysis_id}", status_code=204)
+def delete_patient_analysis(request: Request, analysis_id: str, user=Depends(require_patient)):
+    db = get_collections(request)
+    owner_id = patient_id(user)
+    scope = {"_id": analysis_id, "patient_id": owner_id}
+    upload = db.mri_uploads.find_one(scope)
+    if not upload:
+        raise HTTPException(status_code=404, detail="MRI record not found.")
+
+    if not claim_analysis_operation(
+        db,
+        scope,
+        "deleting",
+        statuses=["completed", "failed"],
+    ):
+        if not db.mri_uploads.find_one(scope):
+            raise HTTPException(status_code=404, detail="MRI record not found.")
+        raise HTTPException(
+            status_code=409,
+            detail="This MRI record is still being processed. Try again when it is complete.",
+        )
+
+    try:
+        report_scope = {"analysis_id": analysis_id, "patient_id": owner_id}
+        reports = list(db.medical_reports.find(report_scope))
+        analysis_scope = {
+            "patient_id": owner_id,
+            "$or": [
+                {"_id": analysis_id},
+                {"analysis_id": analysis_id},
+                {"upload_id": analysis_id},
+            ],
+        }
+        consent_scope = {
+            "patient_id": owner_id,
+            "$or": [
+                {"_id": analysis_id},
+                {"analysis_id": analysis_id},
+            ],
+        }
+        consent = db.research_consents.find_one(consent_scope)
+        storage_keys = [
+            upload.get("storage_key"),
+            *(report.get("storage_key") for report in reports),
+        ]
+        for storage_key in storage_keys:
+            if storage_key:
+                private_file_path(request, storage_key).unlink(missing_ok=True)
+
+        db.medical_reports.delete_many(report_scope)
+        db.analysis_results.delete_many(analysis_scope)
+        db.research_consents.delete_many(consent_scope)
+        audit_event(
+            db,
+            owner_id,
+            "analysis.deleted",
+            analysis_id,
+            {"research_consent": bool(consent and consent.get("consent"))},
+        )
+
+        result = db.mri_uploads.delete_one({**scope, "operation": "deleting"})
+        if result.deleted_count != 1:
+            raise RuntimeError("The MRI record changed during deletion.")
+    except Exception as error:
+        logger.exception("MRI record deletion failed for analysis %s", analysis_id)
+        release_analysis_operation(db, scope, "deleting")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to delete this MRI record completely. Please try again.",
+        ) from error
+
+
 @router.post("/patient/analyses/{analysis_id}/retry")
 async def retry_failed_analysis(request: Request, analysis_id: str, user=Depends(require_patient)):
     db = get_collections(request)
@@ -677,8 +816,11 @@ async def retry_failed_analysis(request: Request, analysis_id: str, user=Depends
     if analysis.get("status") != "failed":
         raise HTTPException(status_code=409, detail="Only failed analyses can be retried.")
 
-    image_path = private_file(request, upload["storage_key"])
+    if not claim_analysis_operation(db, scope, "retry", statuses=["failed"]):
+        raise HTTPException(status_code=409, detail="This MRI record is already being updated.")
+
     try:
+        image_path = private_file(request, upload["storage_key"])
         image_contents = await run_in_threadpool(image_path.read_bytes)
         prediction = await run_in_threadpool(
             run_prediction,
@@ -688,38 +830,62 @@ async def retry_failed_analysis(request: Request, analysis_id: str, user=Depends
             upload["media_type"],
         )
     except HTTPException as prediction_error:
-        audit_event(db, patient_id(user), "analysis.retry_failed", analysis_id)
+        try:
+            audit_event(db, patient_id(user), "analysis.retry_failed", analysis_id)
+        finally:
+            release_analysis_operation(db, scope, "retry", status="failed")
         raise HTTPException(
             status_code=prediction_error.status_code,
             detail=f"Retry failed: {prediction_error.detail}",
         )
+    except Exception:
+        logger.exception("Analysis retry failed for %s", analysis_id)
+        release_analysis_operation(db, scope, "retry", status="failed")
+        raise
 
     now = utc_now()
     analysis.update({**prediction, "status": "completed", "created_at": now})
-    db.analysis_results.update_one(
-        scope,
-        {"$set": {key: value for key, value in analysis.items() if key != "_id"}},
-    )
-    db.mri_uploads.update_one(scope, {"$set": {"status": "completed"}})
-    audit_event(db, patient_id(user), "analysis.retry_succeeded", analysis_id)
-    report = db.medical_reports.find_one({"analysis_id": analysis_id, "patient_id": patient_id(user)})
-    if not report:
-        report = await run_in_threadpool(report_for_analysis, request, db, analysis, upload)
-    return public_analysis(analysis, upload, report)
+    analysis_saved = False
+    try:
+        result = db.analysis_results.update_one(
+            scope,
+            {"$set": {key: value for key, value in analysis.items() if key != "_id"}},
+        )
+        if result.matched_count != 1:
+            raise RuntimeError("The analysis record changed during retry.")
+        analysis_saved = True
+        audit_event(db, patient_id(user), "analysis.retry_succeeded", analysis_id)
+        report = db.medical_reports.find_one({"analysis_id": analysis_id, "patient_id": patient_id(user)})
+        if not report:
+            report = await run_in_threadpool(report_for_analysis, request, db, analysis, upload)
+        return public_analysis(analysis, upload, report)
+    finally:
+        release_analysis_operation(
+            db,
+            scope,
+            "retry",
+            status="completed" if analysis_saved else "failed",
+        )
 
 
 @router.post("/patient/analyses/{analysis_id}/report", status_code=201)
 async def create_analysis_report(request: Request, analysis_id: str, user=Depends(require_patient)):
     db = get_collections(request)
-    analysis = db.analysis_results.find_one({"_id": analysis_id, "patient_id": patient_id(user), "status": "completed"})
-    upload = db.mri_uploads.find_one({"_id": analysis_id, "patient_id": patient_id(user)})
+    scope = {"_id": analysis_id, "patient_id": patient_id(user)}
+    analysis = db.analysis_results.find_one({**scope, "status": "completed"})
+    upload = db.mri_uploads.find_one(scope)
     if not analysis or not upload:
         raise HTTPException(status_code=404, detail="Completed analysis not found.")
-    existing = db.medical_reports.find_one({"analysis_id": analysis_id, "patient_id": patient_id(user)})
-    if existing:
-        return {"report_id": existing["report_id"], "name": existing["name"], "created_at": existing["created_at"]}
-    report = await run_in_threadpool(report_for_analysis, request, db, analysis, upload)
-    return {"report_id": report["report_id"], "name": report["name"], "created_at": report["created_at"]}
+    if not claim_analysis_operation(db, scope, "report", statuses=["completed"]):
+        raise HTTPException(status_code=409, detail="This MRI record is being updated. Try again shortly.")
+    try:
+        existing = db.medical_reports.find_one({"analysis_id": analysis_id, "patient_id": patient_id(user)})
+        if existing:
+            return {"report_id": existing["report_id"], "name": existing["name"], "created_at": existing["created_at"]}
+        report = await run_in_threadpool(report_for_analysis, request, db, analysis, upload)
+        return {"report_id": report["report_id"], "name": report["name"], "created_at": report["created_at"]}
+    finally:
+        release_analysis_operation(db, scope, "report")
 
 
 @router.get("/patient/analyses/{analysis_id}/image")
@@ -802,38 +968,45 @@ def patient_consents(request: Request, user=Depends(require_patient)):
 @router.put("/patient/analyses/{analysis_id}/consent")
 def update_analysis_consent(request: Request, analysis_id: str, data: ConsentUpdate, user=Depends(require_patient)):
     db = get_collections(request)
-    upload = db.mri_uploads.find_one({"_id": analysis_id, "patient_id": patient_id(user)})
+    scope = {"_id": analysis_id, "patient_id": patient_id(user)}
+    upload = db.mri_uploads.find_one(scope)
     if not upload:
         raise HTTPException(status_code=404, detail="Analysis not found.")
+    if not claim_analysis_operation(db, scope, "consent"):
+        raise HTTPException(status_code=409, detail="This MRI record is being updated. Try again shortly.")
+
     now = utc_now()
-    previous = db.research_consents.find_one({"_id": analysis_id, "patient_id": patient_id(user)})
-    if not previous:
-        previous = {
-            "_id": analysis_id,
-            "analysis_id": analysis_id,
-            "patient_id": patient_id(user),
-            "created_at": now,
-            "deidentified": False,
-            "research_eligible": False,
-        }
-    was_consented = previous.get("consent") is True or previous.get("status") in {"active", "withdrawn"}
-    status = "active" if data.consent else "withdrawn" if was_consented else "not_consented"
-    db.research_consents.replace_one(
-        {"_id": analysis_id, "patient_id": patient_id(user)},
-        {
-            **previous,
-            "consent": data.consent,
-            "status": status,
-            "consent_timestamp": now,
-            "consent_version": CONSENT_VERSION,
-            "updated_at": now,
-            "research_eligible": bool(data.consent and previous.get("deidentified") is True),
-        },
-        upsert=True,
-    )
-    event = "research_consent.granted" if data.consent else "research_consent.withdrawn" if was_consented else "research_consent.not_consented"
-    audit_event(db, patient_id(user), event, analysis_id, {"consent_version": CONSENT_VERSION})
-    return {"analysis_id": analysis_id, "consent": data.consent, "status": status, "consent_timestamp": now, "consent_version": CONSENT_VERSION}
+    try:
+        previous = db.research_consents.find_one({"_id": analysis_id, "patient_id": patient_id(user)})
+        if not previous:
+            previous = {
+                "_id": analysis_id,
+                "analysis_id": analysis_id,
+                "patient_id": patient_id(user),
+                "created_at": now,
+                "deidentified": False,
+                "research_eligible": False,
+            }
+        was_consented = previous.get("consent") is True or previous.get("status") in {"active", "withdrawn"}
+        status = "active" if data.consent else "withdrawn" if was_consented else "not_consented"
+        db.research_consents.replace_one(
+            {"_id": analysis_id, "patient_id": patient_id(user)},
+            {
+                **previous,
+                "consent": data.consent,
+                "status": status,
+                "consent_timestamp": now,
+                "consent_version": CONSENT_VERSION,
+                "updated_at": now,
+                "research_eligible": bool(data.consent and previous.get("deidentified") is True),
+            },
+            upsert=True,
+        )
+        event = "research_consent.granted" if data.consent else "research_consent.withdrawn" if was_consented else "research_consent.not_consented"
+        audit_event(db, patient_id(user), event, analysis_id, {"consent_version": CONSENT_VERSION})
+        return {"analysis_id": analysis_id, "consent": data.consent, "status": status, "consent_timestamp": now, "consent_version": CONSENT_VERSION}
+    finally:
+        release_analysis_operation(db, scope, "consent")
 
 
 @router.get("/researcher/approved-dataset")
@@ -898,22 +1071,36 @@ def update_patient_profile(request: Request, data: ProfileUpdate, user=Depends(r
 @router.put("/patient/profile/avatar")
 async def update_patient_avatar(request: Request, file: UploadFile = File(...), user=Depends(require_patient)):
     db = get_collections(request)
-    contents, extension, _, _, _ = await validate_and_sanitize_image(file)
+    contents, extension = await validate_and_sanitize_avatar(file)
     profile = db.patient_profiles.find_one({"user_id": patient_id(user)}) or {}
     old_key = profile.get("avatar_storage_key")
     avatar_id = uuid.uuid4().hex
     storage_key = f"{avatar_id}.{extension}"
-    write_private_file(request, storage_key, contents)
-    db.patient_profiles.update_one(
-        {"user_id": patient_id(user)},
-        {"$set": {"avatar_storage_key": storage_key}, "$setOnInsert": {"user_id": patient_id(user), "created_at": utc_now()}},
-        upsert=True,
-    )
+    try:
+        write_private_file(request, storage_key, contents)
+        db.patient_profiles.update_one(
+            {"user_id": patient_id(user)},
+            {"$set": {"avatar_storage_key": storage_key}, "$setOnInsert": {"user_id": patient_id(user), "created_at": utc_now()}},
+            upsert=True,
+        )
+    except Exception:
+        logger.exception("Could not save uploaded profile avatar for user %s", patient_id(user))
+        for path in (
+            request.app.state.storage_dir / storage_key,
+            request.app.state.storage_dir / f"{storage_key}.tmp",
+        ):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Could not remove incomplete profile avatar file for user %s", patient_id(user))
+        raise HTTPException(status_code=500, detail="Could not save the profile image.") from None
     if old_key:
         try:
             private_file(request, old_key).unlink(missing_ok=True)
         except HTTPException:
             logger.warning("Stored profile avatar key was invalid for user %s", patient_id(user))
+        except OSError:
+            logger.exception("Could not remove previous profile avatar for user %s", patient_id(user))
     audit_event(db, patient_id(user), "profile.avatar_updated")
     return {"avatar_url": "/patient/profile/avatar"}
 
@@ -925,8 +1112,13 @@ def patient_avatar(request: Request, user=Depends(require_patient)):
     if not profile or not profile.get("avatar_storage_key"):
         raise HTTPException(status_code=404, detail="Profile image not found.")
     path = private_file(request, profile["avatar_storage_key"])
-    media_type = "image/png" if path.suffix == ".png" else "image/jpeg"
-    return FileResponse(path, media_type=media_type, content_disposition_type="inline")
+    media_type = {".png": "image/png", ".webp": "image/webp"}.get(path.suffix, "image/jpeg")
+    return FileResponse(
+        path,
+        media_type=media_type,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/patient/settings")

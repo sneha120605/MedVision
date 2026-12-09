@@ -15,6 +15,7 @@ ZoomOut,
   ChevronRight,
   Clock3,
   Download,
+  Eye,
   FileClock,
   FileImage,
   FileText,
@@ -25,6 +26,7 @@ ZoomOut,
   LockKeyhole,
   MessageCircle,
   Microscope,
+  MoreVertical,
   Plus,
   RefreshCw,
   Search,
@@ -33,12 +35,14 @@ ZoomOut,
   ShieldCheck,
   Stethoscope,
   SlidersHorizontal,
+  Trash2,
   Upload,
   UserRound,
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { Link, useParams, useSearchParams, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useOutletContext, useParams, useSearchParams } from 'react-router-dom';
+import AuthenticatedImage from '../components/AuthenticatedImage';
 import { apiFetch, apiRequest, downloadFile } from '../lib/api';
 
 function PageHeader({ eyebrow, title, description, children }) {
@@ -76,6 +80,7 @@ function DemoLabel({ children = 'DEMO PLACEHOLDER' }) {
 }
 
 function PatientDashboard() {
+  const { patientProfile } = useOutletContext();
   const [dashboard, setDashboard] = useState(null);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
@@ -123,6 +128,7 @@ function PatientDashboard() {
 
   const loading = loadedRequest !== requestKey;
   const latest = dashboard?.latest_analysis;
+  const displayName = patientProfile?.name || dashboard?.name;
   const recentUploads = dashboard?.recent_uploads || [];
   const recentAnalyses = dashboard?.recent_analyses || [];
   const recentReports = dashboard?.recent_reports || [];
@@ -131,6 +137,19 @@ function PatientDashboard() {
     manualRefresh.current = true;
     setNotice('');
     setRefresh((current) => current + 1);
+  }
+
+  async function deleteUpload(upload) {
+    if (!window.confirm(`Delete "${upload.file_name}" and its linked analysis, reports, and consent record? This cannot be undone.`)) return;
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest(`/patient/analyses/${upload.analysis_id}`, { method: 'DELETE' });
+      setNotice(`Deleted ${upload.file_name} and its linked records.`);
+      setRefresh((current) => current + 1);
+    } catch (requestError) {
+      setError(requestError.message);
+    }
   }
 
   async function toggleReportPreview(report) {
@@ -185,7 +204,7 @@ function PatientDashboard() {
 
   return (
     <>
-      <PageHeader eyebrow="PATIENT WORKSPACE" title={dashboard?.name ? `Welcome back, ${dashboard.name}` : 'Your MRI dashboard'} description="Your brain MRI uploads, analysis progress, reports and research choices in one place.">
+      <PageHeader eyebrow="PATIENT WORKSPACE" title={displayName ? `Welcome back, ${displayName}` : 'Your MRI dashboard'} description="Your brain MRI uploads, analysis progress, reports and research choices in one place.">
         <button className="portal-button secondary" type="button" onClick={refreshDashboard} disabled={loading}><RefreshCw size={15} className={loading ? 'portal-refresh-spinning' : ''} /> Refresh</button>
         <Link className="portal-button primary" to="/patient/upload-mri"><Plus size={16} /> Upload MRI</Link>
       </PageHeader>
@@ -210,16 +229,37 @@ function PatientDashboard() {
             {loading ? <DashboardListSkeleton rows={3} /> : recentUploads.length ? (
               <div className="portal-dashboard-upload-list">
                 {recentUploads.map((upload) => (
-                  <Link className="portal-dashboard-upload" key={upload.analysis_id} to={`/patient/analysis-results/${upload.analysis_id}`}>
-                    <AuthenticatedImage src={upload.image_url} alt={`MRI thumbnail for ${upload.file_name}`} className="portal-dashboard-thumbnail" />
-                    <span className="portal-dashboard-record-main">
-                      <strong title={upload.file_name}>{upload.file_name}</strong>
-                      <small><CalendarDays size={13} /> {formatDashboardDate(upload.created_at)}</small>
-                      <small className="portal-dashboard-analysis-id">Analysis ID: {upload.analysis_id}</small>
-                    </span>
-                    <span className={`portal-dashboard-status ${upload.status || 'processing'}`}><span />{formatAnalysisStatus(upload.status)}</span>
-                    <ChevronRight className="portal-dashboard-record-chevron" size={17} />
-                  </Link>
+                  <article className="portal-dashboard-upload-row" key={upload.analysis_id}>
+                    <Link className="portal-dashboard-upload" to={`/patient/analysis-results/${upload.analysis_id}`}>
+                      <AuthenticatedImage src={upload.image_url} alt={`MRI thumbnail for ${upload.file_name}`} className="portal-dashboard-thumbnail" />
+                      <span className="portal-dashboard-record-main">
+                        <strong title={upload.file_name}>{upload.file_name}</strong>
+                        <small><CalendarDays size={13} /> {formatDashboardDate(upload.created_at)}</small>
+                        <small className="portal-dashboard-analysis-id">Analysis ID: {upload.analysis_id}</small>
+                      </span>
+                      <span className={`portal-dashboard-status ${upload.status || 'processing'}`}><span />{formatAnalysisStatus(upload.status)}</span>
+                      <ChevronRight className="portal-dashboard-record-chevron" size={17} />
+                    </Link>
+                    <details className="portal-dashboard-upload-actions">
+                      <summary aria-label={`Actions for ${upload.file_name}`} title="More actions">
+                        <MoreVertical size={18} />
+                      </summary>
+                      <div className="portal-upload-action-menu" role="menu">
+                        <Link role="menuitem" to={`/patient/analysis-results/${upload.analysis_id}`}>
+                          <Eye size={15} /> View Details
+                        </Link>
+                        <button
+                          role="menuitem"
+                          type="button"
+                          onClick={() => deleteUpload(upload)}
+                          disabled={upload.status === 'processing'}
+                          title={upload.status === 'processing' ? 'Available after processing completes' : undefined}
+                        >
+                          <Trash2 size={15} /> Delete Record
+                        </button>
+                      </div>
+                    </details>
+                  </article>
                 ))}
               </div>
             ) : (
@@ -621,35 +661,6 @@ function MRIViewer({ image }) {
       )}
     </div>
   );
-}
-
-function AuthenticatedImage({ src, alt, className = '' }) {
-  const [imageState, setImageState] = useState({ src: '', url: '', error: '' });
-
-  useEffect(() => {
-    let active = true;
-    let objectUrl = '';
-    if (!src) return undefined;
-    apiFetch(src)
-      .then((response) => response.blob())
-      .then((blob) => {
-        if (active) {
-          objectUrl = URL.createObjectURL(blob);
-          setImageState({ src, url: objectUrl, error: '' });
-        }
-      })
-      .catch((requestError) => {
-        if (active) setImageState({ src, url: '', error: requestError.message });
-      });
-    return () => {
-      active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [src]);
-
-  if (imageState.src !== src || (!imageState.url && !imageState.error)) return <span className={`portal-thumbnail-loading ${className}`} aria-label="Loading image preview" />;
-  if (imageState.error) return <span className="portal-thumbnail-error" role="img" aria-label={`${alt}: failed to load`}>Image unavailable</span>;
-  return <img className={className} src={imageState.url} alt={alt} />;
 }
 
 function BrainAnatomyGuide() {
@@ -1554,29 +1565,34 @@ function AccountPage({ pageId, role }) {
 
 function PatientAccountPage({ pageId }) {
   const isSettings = pageId === 'settings';
+  const { patientProfile, profileError, profileLoading, setPatientProfile } = useOutletContext();
   const navigate = useNavigate();
   const [data, setData] = useState(null);
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
+  const [name, setName] = useState(null);
+  const [phone, setPhone] = useState(null);
   const [notifications, setNotifications] = useState({ analysis_updates: true, research_updates: false });
   const [passwords, setPasswords] = useState({ current_password: '', new_password: '', confirm: '' });
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [avatarVersion, setAvatarVersion] = useState(0);
+  const [avatarFile, setAvatarFile] = useState(null);
+  const [avatarPreviewUrl, setAvatarPreviewUrl] = useState('');
+  const avatarInputRef = useRef(null);
 
   useEffect(() => {
+    if (!avatarPreviewUrl) return undefined;
+    return () => URL.revokeObjectURL(avatarPreviewUrl);
+  }, [avatarPreviewUrl]);
+
+  useEffect(() => {
+    if (!isSettings) return undefined;
     let active = true;
-    apiRequest(isSettings ? '/patient/settings' : '/patient/profile')
+    apiRequest('/patient/settings')
       .then((response) => {
         if (!active) return;
         setData(response);
-        if (isSettings) setNotifications(response.notifications);
-        else {
-          setName(response.name || '');
-          setPhone(response.phone || '');
-        }
+        setNotifications(response.notifications);
       })
       .catch((requestError) => {
         if (active) setError(requestError.message);
@@ -1592,12 +1608,16 @@ function PatientAccountPage({ pageId }) {
     setSaving(true);
     setError('');
     setNotice('');
+    const updatedName = name ?? patientProfile?.name ?? '';
+    const updatedPhone = phone ?? patientProfile?.phone ?? '';
     try {
       const updated = await apiRequest('/patient/profile', {
         method: 'PUT',
-        body: JSON.stringify({ name, phone }),
+        body: JSON.stringify({ name: updatedName, phone: updatedPhone }),
       });
-      setData(updated);
+      setName(updated.name || '');
+      setPhone(updated.phone || '');
+      setPatientProfile(updated);
       setNotice('Your profile was updated.');
     } catch (requestError) {
       setError(requestError.message);
@@ -1606,21 +1626,40 @@ function PatientAccountPage({ pageId }) {
     }
   }
 
-  async function uploadAvatar(event) {
+  function selectAvatar(event) {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
-    if (!['image/jpeg', 'image/png'].includes(file.type) || file.size > 5 * 1024 * 1024) {
-      setError('Choose a JPG or PNG profile image smaller than 5 MB.');
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+      setError('Choose a JPG, PNG, or WEBP profile image smaller than 5 MB.');
       return;
     }
+    setAvatarFile(file);
+    setAvatarPreviewUrl(URL.createObjectURL(file));
+    setError('');
+    setNotice('');
+  }
+
+  function cancelAvatarSelection() {
+    setAvatarFile(null);
+    setAvatarPreviewUrl('');
+  }
+
+  async function uploadAvatar() {
+    if (!avatarFile) return;
     const formData = new FormData();
-    formData.append('file', file);
+    formData.append('file', avatarFile);
     setSaving(true);
     setError('');
+    setNotice('');
     try {
-      await apiRequest('/patient/profile/avatar', { method: 'PUT', body: formData });
-      setAvatarVersion(Date.now());
+      const uploaded = await apiRequest('/patient/profile/avatar', { method: 'PUT', body: formData });
+      setPatientProfile({
+        ...patientProfile,
+        avatar_url: `${uploaded.avatar_url}?v=${Date.now()}`,
+      });
+      setAvatarFile(null);
+      setAvatarPreviewUrl('');
       setNotice('Your profile picture was updated.');
     } catch (requestError) {
       setError(requestError.message);
@@ -1703,8 +1742,9 @@ function PatientAccountPage({ pageId }) {
     <>
       <PageHeader eyebrow="PATIENT WORKSPACE" title={isSettings ? 'Settings & privacy' : 'Your profile'} description={isSettings ? 'Manage account security, notification preferences, privacy and data requests.' : 'Review and update the patient profile associated with your authenticated account.'} />
       {error && <div className="portal-notice warning" role="alert"><AlertCircle size={18} /><p><strong>Action could not be completed.</strong> {error}</p></div>}
+      {!isSettings && profileError && !error && <div className="portal-notice warning" role="alert"><AlertCircle size={18} /><p><strong>Action could not be completed.</strong> {profileError}</p></div>}
       {notice && <div className="portal-notice info" role="status"><CheckCircle2 size={18} /><p>{notice}</p></div>}
-      {loading ? <p className="portal-loading-note">Loading your account…</p> : isSettings ? (
+      {(isSettings ? loading : profileLoading) ? <p className="portal-loading-note">Loading your account…</p> : isSettings ? (
         <>
           <Panel title="Notification preferences" description="These preferences are saved to your patient profile.">
             <form onSubmit={saveSettings}>
@@ -1739,16 +1779,38 @@ function PatientAccountPage({ pageId }) {
         <Panel title="Patient profile" description="Only information collected for this account is displayed.">
           <form onSubmit={saveProfile}>
             <div className="portal-profile-heading">
-              <div className="portal-profile-avatar">{data?.avatar_url ? <AuthenticatedImage src={`${data.avatar_url}?v=${avatarVersion}`} alt="Patient profile" className="portal-avatar-image" /> : <UserRound size={28} />}</div>
-              <label className="portal-button secondary portal-file-button">Update profile picture<input type="file" accept="image/jpeg,image/png" onChange={uploadAvatar} disabled={saving} /></label>
+              <div className="portal-profile-avatar">
+                {avatarPreviewUrl
+                  ? <img src={avatarPreviewUrl} alt="Selected profile preview" className="portal-avatar-image" />
+                  : patientProfile?.avatar_url
+                    ? <AuthenticatedImage src={patientProfile.avatar_url} alt="Patient profile" className="portal-avatar-image" />
+                    : <UserRound size={28} />}
+              </div>
+              <div className="portal-profile-picture-actions">
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={selectAvatar}
+                  disabled={saving}
+                  hidden
+                />
+                <button className="portal-button secondary" type="button" onClick={() => avatarInputRef.current?.click()} disabled={saving}>Update profile picture</button>
+                {avatarFile && (
+                  <>
+                    <button className="portal-button primary" type="button" onClick={uploadAvatar} disabled={saving}>{saving ? 'Uploading…' : 'Save picture'}</button>
+                    <button className="portal-button secondary" type="button" onClick={cancelAvatarSelection} disabled={saving}>Cancel</button>
+                  </>
+                )}
+              </div>
             </div>
             <div className="portal-profile-form-grid">
-              <label>Full name<input type="text" minLength={2} maxLength={100} required value={name} onChange={(event) => setName(event.target.value)} /></label>
-              <label>Email address<input type="email" value={data?.email || ''} readOnly /></label>
-              <label>Phone number<input type="tel" maxLength={30} value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="Not provided" /></label>
-              <label>Account created<input type="text" value={data?.created_at ? new Date(data.created_at).toLocaleDateString() : 'Not available'} readOnly /></label>
+              <label>Full name<input type="text" minLength={2} maxLength={100} required value={name ?? patientProfile?.name ?? ''} onChange={(event) => setName(event.target.value)} /></label>
+              <label>Email address<input type="email" value={patientProfile?.email || ''} readOnly /></label>
+              <label>Phone number<input type="tel" maxLength={30} value={phone ?? patientProfile?.phone ?? ''} onChange={(event) => setPhone(event.target.value)} placeholder="Not provided" /></label>
+              <label>Account created<input type="text" value={patientProfile?.created_at ? new Date(patientProfile.created_at).toLocaleDateString() : 'Not available'} readOnly /></label>
             </div>
-            <button className="portal-button primary" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save profile'}</button>
+            <button className="portal-button primary" type="submit" disabled={saving || !patientProfile}>{saving ? 'Saving…' : 'Save profile'}</button>
           </form>
           <p className="portal-report-footnote">Your email address is managed by the verified account and cannot be changed here.</p>
         </Panel>

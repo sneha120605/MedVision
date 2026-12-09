@@ -21,8 +21,10 @@ import {
   UserRound,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
+import { apiRequest } from '../lib/api';
+import AuthenticatedImage from './AuthenticatedImage';
 import './Portal.css';
 
 const portalNavigation = {
@@ -80,11 +82,48 @@ const pageTitles = {
 
 export default function PortalLayout({ role }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [patientProfile, setPatientProfile] = useState(null);
+  const [profileLoaded, setProfileLoaded] = useState(false);
+  const [profileError, setProfileError] = useState('');
   const location = useLocation();
   const roleName = role === 'patient' ? 'Patient portal' : 'Researcher portal';
   const basePath = `/${role}`;
   const currentPage = location.pathname.split('/').filter(Boolean).at(-1) || 'dashboard';
   const pageTitle = pageTitles[currentPage] || 'Dashboard';
+
+  useEffect(() => {
+    if (role !== 'patient') return undefined;
+
+    let active = true;
+    apiRequest('/patient/profile')
+      .then((profile) => {
+        if (active) {
+          setPatientProfile(profile);
+          setProfileError('');
+        }
+      })
+      .catch((error) => {
+        if (active) setProfileError(error.message);
+      })
+      .finally(() => {
+        if (active) setProfileLoaded(true);
+      });
+
+    return () => { active = false; };
+  }, [role]);
+
+  const updatePatientProfile = useCallback((profile) => {
+    setPatientProfile(profile);
+    setProfileError('');
+  }, []);
+
+  const profileLoading = role === 'patient' && !profileLoaded;
+  const outletContext = {
+    patientProfile: role === 'patient' ? patientProfile : null,
+    profileError,
+    profileLoading,
+    setPatientProfile: updatePatientProfile,
+  };
 
   return (
     <div className={`portal-shell portal-${role}`}>
@@ -99,6 +138,19 @@ export default function PortalLayout({ role }) {
         </div>
 
         <div className={`portal-role-tag ${role}`}><span />{roleName}</div>
+        {role === 'patient' && (
+          <div className="portal-sidebar-user">
+            <span className="portal-sidebar-user-avatar" aria-hidden="true">
+              {patientProfile?.avatar_url
+                ? <AuthenticatedImage src={patientProfile.avatar_url} alt="" className="portal-avatar-image" />
+                : patientProfile?.name?.trim()?.charAt(0)?.toUpperCase() || <UserRound size={15} />}
+            </span>
+            <span className="portal-sidebar-user-details">
+              <strong>{patientProfile?.name || (profileLoading ? 'Loading profile…' : 'Name unavailable')}</strong>
+              <small title={profileError || undefined}>Patient account</small>
+            </span>
+          </div>
+        )}
         <nav className="portal-nav" aria-label={`${roleName} navigation`}>
           {portalNavigation[role].map(({ group, items }) => (
             <div className="portal-nav-group" key={group}>
@@ -134,14 +186,20 @@ export default function PortalLayout({ role }) {
           <div className="portal-topbar-actions">
             <span className="portal-demo-indicator"><span /> Demo workspace</span>
             <Link className="portal-help-button" to="/contact" aria-label="Contact MedVision project team"><CircleHelp size={18} /></Link>
-            <div className={`portal-avatar ${role}`} aria-hidden="true">{role === 'patient' ? 'P' : <Microscope size={17} />}</div>
-            <span className="portal-account-label">{role === 'patient' ? 'Patient account' : 'Research account'}</span>
+            <div className={`portal-avatar ${role}`} aria-hidden="true">
+              {role === 'patient'
+                ? patientProfile?.avatar_url
+                  ? <AuthenticatedImage key={patientProfile.avatar_url} src={patientProfile.avatar_url} alt="" className="portal-avatar-image" />
+                  : patientProfile?.name?.trim()?.charAt(0)?.toUpperCase() || 'P'
+                : <Microscope size={17} />}
+            </div>
+            <span className="portal-account-label">{role === 'patient' ? patientProfile?.name || 'Patient account' : 'Research account'}</span>
             <ChevronDown size={15} className="portal-account-chevron" />
           </div>
         </header>
 
         <main className="portal-content">
-          <Outlet />
+          <Outlet context={outletContext} />
         </main>
       </div>
     </div>
