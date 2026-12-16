@@ -27,6 +27,8 @@ from reportlab.platypus import Image as PDFImage
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 from starlette.concurrency import run_in_threadpool
 
+from auth_utils import account_is_active, authorized_roles, is_configured_admin
+
 
 logger = logging.getLogger("medvision.patient_api")
 router = APIRouter()
@@ -34,7 +36,8 @@ bearer_scheme = HTTPBearer(auto_error=False)
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_AVATAR_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
-CONSENT_VERSION = "1.0"
+CONSENT_VERSION = "2.0"
+RESEARCH_DATA_CATEGORIES = ["mri_image", "ai_analysis_report", "scan_dimensions"]
 ALLOWED_CLASSES = {"glioma", "meningioma", "pituitary", "notumor"}
 ALLOWED_CATEGORIES = {
     "glioma": "Glioma",
@@ -72,7 +75,7 @@ def get_collections(request: Request):
 
 def require_user(request: Request, credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
     if not credentials:
-        raise HTTPException(status_code=401, detail="Sign in to access patient data.")
+        raise HTTPException(status_code=401, detail="Sign in to access this portal.")
 
     try:
         payload = jwt.decode(
@@ -91,8 +94,12 @@ def require_user(request: Request, credentials: HTTPAuthorizationCredentials = D
     user = db.users.find_one({"_id": ObjectId(subject)})
     if not user or not user.get("email_verified", False):
         raise HTTPException(status_code=401, detail="Your account is unavailable or unverified.")
+    if not account_is_active(user):
+        raise HTTPException(status_code=403, detail="This account is not active.")
 
-    if payload.get("role") != user.get("role"):
+    roles = authorized_roles(user)
+    active_portal = payload.get("active_portal", payload.get("role"))
+    if active_portal != payload.get("role") or active_portal not in roles:
         raise HTTPException(status_code=403, detail="Your account role does not permit this request.")
 
     if payload.get("ver", 0) != user.get("auth_version", 0):
@@ -102,17 +109,35 @@ def require_user(request: Request, credentials: HTTPAuthorizationCredentials = D
     if token_id and db.revoked_tokens.find_one({"_id": token_id}):
         raise HTTPException(status_code=401, detail="Your session has been revoked. Sign in again.")
 
-    return user
+    return {
+        **user,
+        "_active_portal": active_portal,
+        "_authorized_roles": roles,
+    }
+
+
+@router.get("/auth/session")
+def auth_session(request: Request, user=Depends(require_user)):
+    admin_email = getattr(request.app.state, "admin_email", None)
+    return {
+        "active_portal": user["_active_portal"],
+        "authorized_roles": user["_authorized_roles"],
+        "is_admin": is_configured_admin(user, admin_email),
+        "user": {
+            "name": user.get("name", ""),
+            "email": user.get("email", ""),
+        },
+    }
 
 
 def require_patient(user=Depends(require_user)):
-    if user.get("role") != "patient":
+    if user.get("_active_portal", user.get("role")) != "patient":
         raise HTTPException(status_code=403, detail="Patient access is required.")
     return user
 
 
 def require_researcher(user=Depends(require_user)):
-    if user.get("role") != "researcher":
+    if user.get("_active_portal", user.get("role")) != "researcher":
         raise HTTPException(status_code=403, detail="Researcher access is required.")
     return user
 
@@ -389,6 +414,235 @@ def report_for_analysis(request: Request, db, analysis: dict, upload: dict):
     return report
 
 
+def stage_research_case(request: Request, db, analysis: dict, upload: dict) -> Optional[dict]:
+    analysis_id = analysis["analysis_id"]
+    owner_id = analysis["patient_id"]
+    consent = db.research_consents.find_one({"_id": analysis_id, "patient_id": owner_id})
+    if (
+        not consent
+        or consent.get("consent") is not True
+        or consent.get("status") != "active"
+        or consent.get("consent_withdrawn") is True
+    ):
+        return None
+    if analysis.get("status") != "completed" or upload.get("status") != "completed":
+        db.research_consents.update_one(
+            {"_id": analysis_id, "patient_id": owner_id},
+            {"$set": {"research_sync_status": "waiting_for_analysis", "updated_at": utc_now()}},
+        )
+        return None
+
+    permitted_categories = [
+        category for category in consent.get("permitted_data_categories", [])
+        if category in RESEARCH_DATA_CATEGORIES
+    ]
+    if not {"mri_image", "ai_analysis_report"}.issubset(permitted_categories):
+        db.research_consents.update_one(
+            {"_id": analysis_id, "patient_id": owner_id},
+            {"$set": {"research_sync_status": "missing_permission", "updated_at": utc_now()}},
+        )
+        return None
+
+    case_id = consent.get("research_case_id")
+    mapping_by_case = (
+        db.research_case_mappings.find_one({"research_case_id": case_id})
+        if isinstance(case_id, str)
+        else None
+    )
+    mapping_by_analysis = db.research_case_mappings.find_one({
+        "analysis_id": analysis_id,
+        "patient_id": owner_id,
+    })
+    mapping = mapping_by_analysis or mapping_by_case
+    mapping_is_valid = bool(
+        mapping
+        and mapping.get("patient_id") == owner_id
+        and mapping.get("analysis_id") == analysis_id
+        and isinstance(mapping.get("research_case_id"), str)
+    )
+    if mapping_is_valid:
+        case_id = mapping["research_case_id"]
+    existing = db.research_dataset.find_one({"research_case_id": case_id}) if isinstance(case_id, str) else None
+    if mapping and not mapping_is_valid:
+        case_id = f"MV-RES-{uuid.uuid4().hex[:12].upper()}"
+        existing = None
+        mapping = None
+    elif not mapping and not existing:
+        case_id = f"MV-RES-{uuid.uuid4().hex[:12].upper()}"
+        existing = None
+
+    image_key = (
+        existing.get("deidentified_mri_path") or existing.get("staged_image_storage_key")
+        if existing
+        else mapping.get("staged_image_storage_key") if mapping else None
+    )
+    image_is_reusable = (
+        isinstance(image_key, str)
+        and image_key != upload.get("storage_key")
+        and re.fullmatch(r"[a-f0-9]{32}\.(?:png|jpg)", image_key) is not None
+    )
+    if image_is_reusable:
+        try:
+            private_file(request, image_key)
+        except HTTPException:
+            image_is_reusable = False
+
+    if not image_is_reusable:
+        extension = Path(upload["storage_key"]).suffix.lower().lstrip(".")
+        if extension not in {"png", "jpg"}:
+            raise ValueError("Unsupported source image extension for research staging.")
+        image_key = f"{uuid.uuid4().hex}.{extension}"
+        source_contents = private_file(request, upload["storage_key"]).read_bytes()
+        write_private_file(request, image_key, source_contents)
+
+    now = utc_now()
+    predicted_category = analysis.get("predicted_class")
+    confidence = analysis.get("confidence")
+    if not isinstance(predicted_category, str) or predicted_category not in ALLOWED_CLASSES:
+        predicted_category = None
+    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool) or not 0 <= confidence <= 100:
+        confidence = None
+    image_details = upload.get("image_details")
+    image_details = image_details if isinstance(image_details, dict) else {}
+
+    deidentification_verified = bool(
+        existing
+        and image_is_reusable
+        and existing.get("deidentified_mri_path") == image_key
+        and existing.get("deidentified") is True
+        and existing.get("deidentification_status") == "verified"
+        and isinstance(existing.get("deidentification_reviewed_at"), datetime)
+    )
+    research_record = {
+        "_id": case_id,
+        "research_case_id": case_id,
+        "staged_image_storage_key": image_key,
+        "deidentified_mri_path": image_key if deidentification_verified else None,
+        "deidentified_report": {
+            "research_case_id": case_id,
+            "generated_at": analysis.get("created_at"),
+            "predicted_category": predicted_category,
+            "confidence_score": float(confidence) if confidence is not None else None,
+            "disclaimer": "AI research output only; not a diagnosis or a measure of clinical certainty.",
+        },
+        "predicted_category": predicted_category,
+        "confidence_score": float(confidence) if confidence is not None else None,
+        "permitted_scan_metadata": (
+            {
+                key: image_details.get(key)
+                for key in ("width", "height")
+                if isinstance(image_details.get(key), int)
+                and not isinstance(image_details.get(key), bool)
+            }
+            if "scan_dimensions" in permitted_categories
+            else {}
+        ),
+        "permitted_data_categories": permitted_categories,
+        "consent_status": "active",
+        "consent_version": consent.get("consent_version", CONSENT_VERSION),
+        "deidentified": deidentification_verified,
+        "deidentification_status": "verified" if deidentification_verified else "pending_review",
+        "deidentification_reviewed_at": existing.get("deidentification_reviewed_at") if deidentification_verified else None,
+        "research_eligible": deidentification_verified,
+        "status": "approved" if deidentification_verified else "pending_review",
+        "created_at": existing.get("created_at", now) if existing else now,
+        "last_updated_at": now,
+    }
+    db.research_case_mappings.update_one(
+        {"research_case_id": case_id},
+        {"$set": {
+            "research_case_id": case_id,
+            "patient_id": owner_id,
+            "analysis_id": analysis_id,
+            "staged_image_storage_key": image_key,
+            "updated_at": now,
+        }},
+        upsert=True,
+    )
+    db.research_dataset.replace_one(
+        {"research_case_id": case_id},
+        research_record,
+        upsert=True,
+    )
+    db.research_consents.update_one(
+        {"_id": analysis_id, "patient_id": owner_id},
+        {"$set": {
+            "research_case_id": case_id,
+            "research_sync_status": research_record["status"],
+            "updated_at": now,
+        }},
+    )
+    current_consent = db.research_consents.find_one({
+        "_id": analysis_id,
+        "patient_id": owner_id,
+    })
+    if (
+        not current_consent
+        or current_consent.get("consent") is not True
+        or current_consent.get("status") != "active"
+        or current_consent.get("consent_withdrawn") is True
+        or current_consent.get("research_case_id") != case_id
+    ):
+        revoke_research_case(
+            request,
+            db,
+            {"research_case_id": case_id},
+            upload.get("storage_key"),
+        )
+        return {"research_case_id": case_id, "status": "withdrawn"}
+    return {"research_case_id": case_id, "status": research_record["status"]}
+
+
+def revoke_research_case(
+    request: Request,
+    db,
+    consent: Optional[dict],
+    original_image_key: Optional[str] = None,
+) -> None:
+    if not consent:
+        return
+    case_ids = set()
+    case_id = consent.get("research_case_id")
+    if isinstance(case_id, str):
+        case_ids.add(case_id)
+    analysis_id = consent.get("analysis_id") or consent.get("_id")
+    owner_id = consent.get("patient_id")
+    mappings = []
+    if isinstance(analysis_id, str) and owner_id is not None:
+        mappings = list(db.research_case_mappings.find({
+            "analysis_id": analysis_id,
+            "patient_id": owner_id,
+        }))
+        case_ids.update(
+            mapping["research_case_id"]
+            for mapping in mappings
+            if isinstance(mapping.get("research_case_id"), str)
+        )
+    image_keys = {consent.get("research_image_storage_key")}
+    for research_case_id in case_ids:
+        research_record = db.research_dataset.find_one({"research_case_id": research_case_id})
+        if research_record:
+            image_keys.update({
+                research_record.get("deidentified_mri_path"),
+                research_record.get("staged_image_storage_key"),
+            })
+        mapping = db.research_case_mappings.find_one({"research_case_id": research_case_id})
+        if mapping:
+            image_keys.add(mapping.get("staged_image_storage_key"))
+        db.research_dataset.delete_one({"research_case_id": research_case_id})
+        db.research_case_mappings.delete_one({"research_case_id": research_case_id})
+    for image_key in image_keys:
+        if (
+            isinstance(image_key, str)
+            and image_key != original_image_key
+            and re.fullmatch(r"[a-f0-9]{32}\.(?:png|jpg|webp)", image_key)
+        ):
+            try:
+                private_file_path(request, image_key).unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Unable to remove a revoked research image copy for case %s", case_id)
+
+
 def public_analysis(analysis: dict, upload: dict, report: Optional[dict] = None):
     return {
         "analysis_id": analysis["analysis_id"],
@@ -471,11 +725,17 @@ async def create_analysis(
         "analysis_id": analysis_id,
         "patient_id": patient_id(user),
         "consent": bool(research_consent),
+        "consent_given": bool(research_consent),
+        "consent_date": now if research_consent else None,
+        "consent_withdrawn": False,
+        "withdrawal_date": None,
+        "permitted_data_categories": RESEARCH_DATA_CATEGORIES.copy() if research_consent else [],
         "status": "active" if research_consent else "not_consented",
         "consent_timestamp": now,
         "consent_version": CONSENT_VERSION,
         "deidentified": False,
         "research_eligible": False,
+        "research_sync_status": "waiting_for_analysis" if research_consent else "not_consented",
         "created_at": now,
         "updated_at": now,
     }
@@ -556,10 +816,20 @@ async def create_analysis(
             {"_id": analysis_id, "patient_id": patient_id(user)},
             {"$set": {"status": "completed"}},
         )
+    research_sync = None
+    if research_consent:
+        research_sync = await run_in_threadpool(
+            stage_research_case,
+            request,
+            db,
+            analysis,
+            upload_record,
+        )
     db.research_consents.update_one({"_id": analysis_id}, {"$set": {"analysis_id": analysis_id, "updated_at": utc_now()}})
     return {
         **public_analysis(analysis, upload_record, report),
         "report_status": "available" if report else "generation_failed",
+        "research_sync_status": research_sync["status"] if research_sync else "not_consented",
     }
 
 
@@ -632,21 +902,42 @@ def patient_dashboard(
             upload_status_counts[status] = group["count"]
         total_bytes += group["total_bytes"]
 
-    total_consents = db.research_consents.count_documents(scope)
-    approved = db.research_consents.count_documents({
-        **scope,
-        "consent": True,
-        "status": "active",
-        "deidentified": True,
-        "research_eligible": True,
-    })
-    withdrawn = db.research_consents.count_documents({**scope, "status": "withdrawn"})
-    waiting_for_deidentification = db.research_consents.count_documents({
-        **scope,
-        "consent": True,
-        "status": "active",
-        "deidentified": {"$ne": True},
-    })
+    consent_records = list(db.research_consents.find(scope))
+    total_consents = len(consent_records)
+    withdrawn = sum(1 for consent in consent_records if consent.get("status") == "withdrawn")
+    active_consents = [
+        consent for consent in consent_records
+        if consent.get("consent") is True and consent.get("status") == "active"
+    ]
+    approved = 0
+    waiting_for_deidentification = 0
+    for consent in active_consents:
+        research_record = (
+            db.research_dataset.find_one({"research_case_id": consent.get("research_case_id")})
+            if consent.get("research_case_id")
+            else None
+        )
+        if research_record:
+            is_approved = (
+                research_record.get("status") == "approved"
+                and research_record.get("deidentified") is True
+                and research_record.get("deidentification_status") == "verified"
+                and isinstance(research_record.get("deidentification_reviewed_at"), datetime)
+                and bool(research_record.get("deidentified_mri_path"))
+                and research_record.get("research_eligible") is True
+            )
+        else:
+            is_approved = (
+                consent.get("deidentified") is True
+                and consent.get("research_eligible") is True
+                and consent.get("deidentification_status") == "verified"
+                and isinstance(consent.get("deidentification_reviewed_at"), datetime)
+                and bool(consent.get("research_image_storage_key"))
+            )
+        if is_approved:
+            approved += 1
+        else:
+            waiting_for_deidentification += 1
     latest = recent_analyses[0] if recent_analyses else None
     return {
         "name": user.get("name", "Patient"),
@@ -662,7 +953,7 @@ def patient_dashboard(
             "not_approved": max(total_consents - approved - withdrawn, 0),
             "withdrawn": withdrawn,
             "waiting_for_deidentification": waiting_for_deidentification,
-            "consented": db.research_consents.count_documents({**scope, "consent": True, "status": "active"}),
+            "consented": len(active_consents),
             "not_consented": db.research_consents.count_documents({**scope, "consent": False}),
         },
         "storage_summary": {
@@ -722,6 +1013,11 @@ def patient_analysis_detail(request: Request, analysis_id: str, user=Depends(req
         raise HTTPException(status_code=404, detail="Analysis not found.")
     report = db.medical_reports.find_one({"analysis_id": analysis_id, "patient_id": patient_id(user)})
     consent = db.research_consents.find_one({"_id": analysis_id, "patient_id": patient_id(user)})
+    research_record = (
+        db.research_dataset.find_one({"research_case_id": consent.get("research_case_id")})
+        if consent and consent.get("research_case_id")
+        else None
+    )
     return {
         **public_analysis(analysis, upload, report),
         "consent": {
@@ -729,6 +1025,7 @@ def patient_analysis_detail(request: Request, analysis_id: str, user=Depends(req
             "status": consent.get("status", "not_consented") if consent else "not_consented",
             "consent_timestamp": consent.get("consent_timestamp") if consent else None,
             "consent_version": consent.get("consent_version") if consent else CONSENT_VERSION,
+            "research_sync_status": research_record.get("status") if research_record else consent.get("research_sync_status", "not_consented") if consent else "not_consented",
         },
     }
 
@@ -774,6 +1071,7 @@ def delete_patient_analysis(request: Request, analysis_id: str, user=Depends(req
             ],
         }
         consent = db.research_consents.find_one(consent_scope)
+        revoke_research_case(request, db, consent, upload.get("storage_key"))
         storage_keys = [
             upload.get("storage_key"),
             *(report.get("storage_key") for report in reports),
@@ -858,6 +1156,8 @@ async def retry_failed_analysis(request: Request, analysis_id: str, user=Depends
         report = db.medical_reports.find_one({"analysis_id": analysis_id, "patient_id": patient_id(user)})
         if not report:
             report = await run_in_threadpool(report_for_analysis, request, db, analysis, upload)
+        upload["status"] = "completed"
+        await run_in_threadpool(stage_research_case, request, db, analysis, upload)
         return public_analysis(analysis, upload, report)
     finally:
         release_analysis_operation(
@@ -944,6 +1244,11 @@ def patient_consents(request: Request, user=Depends(require_patient)):
     for item in items:
         analysis_id = item["analysis_id"]
         analysis = db.analysis_results.find_one({"_id": analysis_id, "patient_id": patient_id(user)})
+        research_record = (
+            db.research_dataset.find_one({"research_case_id": item.get("research_case_id")})
+            if item.get("research_case_id")
+            else None
+        )
         history = list(db.audit_logs.find(
             {
                 "patient_id": patient_id(user),
@@ -959,6 +1264,13 @@ def patient_consents(request: Request, user=Depends(require_patient)):
             "status": item.get("status", "not_consented"),
             "consent_timestamp": item.get("consent_timestamp"),
             "consent_version": item.get("consent_version", CONSENT_VERSION),
+            "consent_given": item.get("consent_given", item.get("consent") is True),
+            "consent_date": item.get("consent_date"),
+            "consent_withdrawn": bool(item.get("consent_withdrawn")),
+            "withdrawal_date": item.get("withdrawal_date"),
+            "permitted_data_categories": item.get("permitted_data_categories", []),
+            "research_case_id": item.get("research_case_id"),
+            "research_sync_status": research_record.get("status") if research_record else item.get("research_sync_status", "not_consented"),
             "updated_at": item.get("updated_at"),
             "history": history,
         })
@@ -987,57 +1299,62 @@ def update_analysis_consent(request: Request, analysis_id: str, data: ConsentUpd
                 "deidentified": False,
                 "research_eligible": False,
             }
-        was_consented = previous.get("consent") is True or previous.get("status") in {"active", "withdrawn"}
+        was_consented = (
+            previous.get("consent_given") is True
+            or previous.get("consent") is True
+            or previous.get("status") in {"active", "withdrawn"}
+        )
         status = "active" if data.consent else "withdrawn" if was_consented else "not_consented"
+        consent_date = now if data.consent else previous.get("consent_date")
+        consent_withdrawn = False if data.consent else was_consented
+        withdrawal_date = (
+            None if data.consent
+            else now if was_consented and not previous.get("consent_withdrawn")
+            else previous.get("withdrawal_date")
+        )
+        permitted_categories = (
+            RESEARCH_DATA_CATEGORIES.copy()
+            if data.consent
+            else previous.get("permitted_data_categories", []) if was_consented else []
+        )
         db.research_consents.replace_one(
             {"_id": analysis_id, "patient_id": patient_id(user)},
             {
                 **previous,
                 "consent": data.consent,
+                "consent_given": previous.get("consent_given", was_consented) or data.consent,
+                "consent_date": consent_date,
+                "consent_withdrawn": consent_withdrawn,
+                "withdrawal_date": withdrawal_date,
+                "permitted_data_categories": permitted_categories,
                 "status": status,
                 "consent_timestamp": now,
                 "consent_version": CONSENT_VERSION,
                 "updated_at": now,
-                "research_eligible": bool(data.consent and previous.get("deidentified") is True),
+                "research_eligible": False,
+                "research_sync_status": "waiting_for_analysis" if data.consent else "withdrawn" if was_consented else "not_consented",
             },
             upsert=True,
         )
         event = "research_consent.granted" if data.consent else "research_consent.withdrawn" if was_consented else "research_consent.not_consented"
         audit_event(db, patient_id(user), event, analysis_id, {"consent_version": CONSENT_VERSION})
-        return {"analysis_id": analysis_id, "consent": data.consent, "status": status, "consent_timestamp": now, "consent_version": CONSENT_VERSION}
+        if data.consent:
+            analysis = db.analysis_results.find_one({"_id": analysis_id, "patient_id": patient_id(user)})
+            research_sync = stage_research_case(request, db, analysis, upload) if analysis else None
+        else:
+            revoke_research_case(request, db, previous, upload.get("storage_key"))
+            research_sync = None
+        return {
+            "analysis_id": analysis_id,
+            "consent": data.consent,
+            "status": status,
+            "consent_timestamp": now,
+            "consent_version": CONSENT_VERSION,
+            "research_case_id": research_sync["research_case_id"] if research_sync else previous.get("research_case_id"),
+            "research_sync_status": research_sync["status"] if research_sync else "waiting_for_analysis" if data.consent else "withdrawn" if was_consented else "not_consented",
+        }
     finally:
         release_analysis_operation(db, scope, "consent")
-
-
-@router.get("/researcher/approved-dataset")
-def approved_research_dataset(request: Request, user=Depends(require_researcher)):
-    db = get_collections(request)
-    eligible = db.research_consents.find({
-        "consent": True,
-        "status": "active",
-        "deidentified": True,
-        "research_eligible": True,
-    }).limit(100)
-    records = []
-    for consent in eligible:
-        analysis = db.analysis_results.find_one({
-            "_id": consent["analysis_id"],
-            "patient_id": consent["patient_id"],
-            "status": "completed",
-        })
-        if analysis:
-            records.append({
-                "case_id": uuid.uuid5(uuid.NAMESPACE_URL, consent["analysis_id"]).hex,
-                "predicted_class": analysis["predicted_class"],
-                "confidence": analysis["confidence"],
-                "created_at": analysis["created_at"],
-            })
-    audit_event(db, user["_id"], "research_dataset.viewed", details={"returned_count": len(records)})
-    return {
-        "items": records,
-        "count": len(records),
-        "message": "Only currently consented records that passed de-identification are eligible. No image de-identification pipeline is configured, so new uploads remain excluded.",
-    }
 
 
 @router.get("/patient/profile")
@@ -1213,8 +1530,3 @@ def logout(request: Request, credentials: HTTPAuthorizationCredentials = Depends
                 upsert=True,
             )
     audit_event(get_collections(request), patient_id(user), "account.logged_out")
-
-
-@router.get("/researcher/profile")
-def researcher_identity(user=Depends(require_researcher)):
-    return {"name": user.get("name", ""), "email": user.get("email", ""), "role": "researcher"}
