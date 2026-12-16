@@ -1,0 +1,55 @@
+.role-access-request-list {
+  display: grid;
+  gap: 12px;
+}
+
+.role-access-request-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 16px;
+  border: 1px solid #e6edf4;
+  border-radius: 9px;
+  background: #fbfdff;
+}
+
+.role-access-request-card h3 {
+  margin: 0 0 5px;
+  color: #294664;
+  font: 700 13px Manrope, sans-serif;
+}
+
+.role-access-request-card p:not(.portal-eyebrow) {
+  margin: 4px 0;
+  color: #71869a;
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.role-access-request-card small {
+  display: inline-block;
+  margin-top: 6px;
+  color: #91a0ad;
+  font-size: 9px;
+}
+
+.role-access-request-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .role-access-request-card {
+    flex-direction: column;
+  }
+
+  .role-access-request-actions {
+    width: 100%;
+  }
+
+  .role-access-request-actions .portal-button {
+    flex: 1;
+  }
+}
