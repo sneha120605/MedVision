@@ -4,6 +4,13 @@ export function apiUrl(path) {
   return `${API_BASE_URL}${path}`;
 }
 
+export function clearAuthSession() {
+  sessionStorage.removeItem('medvision_token');
+  sessionStorage.removeItem('medvision_role');
+  sessionStorage.removeItem('medvision_active_portal');
+  sessionStorage.removeItem('medvision_authorized_roles');
+}
+
 export async function apiFetch(path, options = {}) {
   const headers = new Headers(options.headers || {});
   headers.set('Accept', 'application/json');
@@ -16,8 +23,7 @@ export async function apiFetch(path, options = {}) {
 
   const response = await fetch(apiUrl(path), { ...options, headers });
   if (response.status === 401) {
-    sessionStorage.removeItem('medvision_token');
-    sessionStorage.removeItem('medvision_role');
+    clearAuthSession();
     window.dispatchEvent(new Event('medvision:session-expired'));
   }
 
@@ -78,8 +84,7 @@ export function apiUpload(path, formData, onProgress) {
       }
 
       if (request.status === 401) {
-        sessionStorage.removeItem('medvision_token');
-        sessionStorage.removeItem('medvision_role');
+        clearAuthSession();
         window.dispatchEvent(new Event('medvision:session-expired'));
       }
       if (request.status < 200 || request.status >= 300) {
