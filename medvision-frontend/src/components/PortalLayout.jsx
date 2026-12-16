@@ -12,6 +12,7 @@ import {
   FolderSearch,
   HeartHandshake,
   LayoutDashboard,
+  LogOut,
   Menu,
   Microscope,
   ScanLine,
@@ -22,8 +23,8 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
-import { apiRequest } from '../lib/api';
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { apiRequest, clearAuthSession } from '../lib/api';
 import AuthenticatedImage from './AuthenticatedImage';
 import './Portal.css';
 
@@ -78,14 +79,18 @@ const pageTitles = {
   'saved-cases': 'Saved cases',
   profile: 'Profile',
   settings: 'Settings',
+  'role-access-requests': 'Portal access requests',
+  'research-review': 'Research de-identification review',
 };
 
-export default function PortalLayout({ role }) {
+export default function PortalLayout({ role, isAdmin = false }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [patientProfile, setPatientProfile] = useState(null);
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [profileError, setProfileError] = useState('');
+  const [logoutLoading, setLogoutLoading] = useState(false);
   const location = useLocation();
+  const navigate = useNavigate();
   const roleName = role === 'patient' ? 'Patient portal' : 'Researcher portal';
   const basePath = `/${role}`;
   const currentPage = location.pathname.split('/').filter(Boolean).at(-1) || 'dashboard';
@@ -117,12 +122,26 @@ export default function PortalLayout({ role }) {
     setProfileError('');
   }, []);
 
+  async function logout() {
+    setLogoutLoading(true);
+    let logoutError = '';
+    try {
+      await apiRequest(`/${role}/logout`, { method: 'POST' });
+    } catch (requestError) {
+      logoutError = requestError.message;
+    } finally {
+      clearAuthSession();
+      navigate(`/login?role=${role}`, { replace: true, state: { logoutError } });
+    }
+  }
+
   const profileLoading = role === 'patient' && !profileLoaded;
   const outletContext = {
     patientProfile: role === 'patient' ? patientProfile : null,
     profileError,
     profileLoading,
     setPatientProfile: updatePatientProfile,
+    logout,
   };
 
   return (
@@ -171,10 +190,32 @@ export default function PortalLayout({ role }) {
               })}
             </div>
           ))}
+          {isAdmin && (
+            <div className="portal-nav-group">
+              <div className="portal-nav-label">ADMINISTRATION</div>
+              <NavLink
+                to={`${basePath}/role-access-requests`}
+                className={({ isActive }) => `portal-nav-link ${isActive ? 'active' : ''}`}
+                onClick={() => setSidebarOpen(false)}
+              >
+                <ShieldCheck size={17} strokeWidth={1.8} /><span>Portal access requests</span>
+              </NavLink>
+              <NavLink
+                to={`${basePath}/research-review`}
+                className={({ isActive }) => `portal-nav-link ${isActive ? 'active' : ''}`}
+                onClick={() => setSidebarOpen(false)}
+              >
+                <ShieldCheck size={17} strokeWidth={1.8} /><span>Research de-identification review</span>
+              </NavLink>
+            </div>
+          )}
         </nav>
 
         <div className="portal-sidebar-bottom">
           <div className="portal-sidebar-help"><CircleHelp size={17} /><span><strong>Need a hand?</strong><small>Explore the project guide</small></span></div>
+          <button className="portal-logout-button" type="button" onClick={logout} disabled={logoutLoading}>
+            <LogOut size={16} /><span>{logoutLoading ? 'Signing out…' : 'Sign out'}</span>
+          </button>
           <Link className="portal-switch-link" to="/">Back to MedVision website</Link>
         </div>
       </aside>
