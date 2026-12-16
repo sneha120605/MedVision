@@ -43,7 +43,7 @@ ZoomOut,
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useOutletContext, useParams, useSearchParams } from 'react-router-dom';
 import AuthenticatedImage from '../components/AuthenticatedImage';
-import { apiFetch, apiRequest, downloadFile } from '../lib/api';
+import { apiFetch, apiRequest, clearAuthSession, downloadFile } from '../lib/api';
 
 function PageHeader({ eyebrow, title, description, children }) {
   return (
@@ -1354,11 +1354,17 @@ function ConsentPage() {
     setError('');
     setNotice('');
     try {
-      await apiRequest(`/patient/analyses/${item.analysis_id}/consent`, {
+      const result = await apiRequest(`/patient/analyses/${item.analysis_id}/consent`, {
         method: 'PUT',
         body: JSON.stringify({ consent }),
       });
-      setNotice(consent ? 'Your voluntary permission has been recorded.' : 'Research permission was withdrawn. Your MRI and report remain in your private account.');
+      setNotice(consent
+        ? result.research_sync_status === 'pending_review'
+          ? 'Your permission is recorded. A separate research copy is staged privately and will remain unavailable to researchers until de-identification review is verified.'
+          : result.research_sync_status === 'waiting_for_analysis'
+            ? 'Your permission is recorded. The research copy will be staged after analysis completes.'
+            : 'Your voluntary permission has been recorded.'
+        : 'Research permission was withdrawn. Research access is blocked; your original MRI and report remain in your private account.');
       setRefresh((value) => value + 1);
     } catch (requestError) {
       setError(requestError.message);
@@ -1370,21 +1376,21 @@ function ConsentPage() {
   return (
     <>
       <PageHeader eyebrow="PATIENT WORKSPACE" title="Research & consent" description="Manage optional medical research permission independently for each MRI and its associated report." />
-      <div className="portal-notice info"><LockKeyhole size={18} /><p><strong>Consent is optional and defaults to NO.</strong> Your choice does not affect care. Researchers can only access records with current permission and a verified de-identification review; this prototype does not yet have an image de-identification pipeline, so patient scans remain excluded.</p></div>
+      <div className="portal-notice info"><LockKeyhole size={18} /><p><strong>Consent is optional and defaults to NO.</strong> Your choice does not affect care. If you agree, a separate research image and AI summary are staged privately; researchers cannot access them until a trusted review verifies the image contains no identifying information. Your original MRI, filename, and patient PDF remain private and unchanged. Consent can be withdrawn at any time.</p></div>
       {error && <div className="portal-notice warning" role="alert"><AlertCircle size={18} /><p><strong>Consent could not be updated.</strong> {error}</p></div>}
       {notice && <div className="portal-notice info" role="status"><CheckCircle2 size={18} /><p>{notice}</p></div>}
-      <Panel title="Your per-analysis permissions" description="YES permits research use only after de-identification and backend eligibility checks. NO keeps the MRI and report private.">
+      <Panel title="Your per-analysis permissions" description="YES permits the MRI image, AI prediction/report summary, and image dimensions to be considered for research after de-identification review. NO keeps the record private.">
         {consentsLoading ? <p className="portal-loading-note">Loading consent history…</p> : items.length ? (
           <div className="portal-consent-history">{items.map((item) => <article className={`portal-consent-record ${focusedAnalysis === item.analysis_id ? 'focused' : ''}`} key={item.analysis_id}>
-            <div className="portal-consent-record-header"><div><strong>{predictionLabel(item.predicted_class || 'Analysis')}</strong><small>Analysis ID: <code>{item.analysis_id}</code></small><small>Updated {item.updated_at ? new Date(item.updated_at).toLocaleString() : new Date(item.consent_timestamp).toLocaleString()} · consent version {item.consent_version}</small></div><span className={item.consent && item.status === 'active' ? 'portal-consent-pill active' : 'portal-consent-pill'}>{item.consent && item.status === 'active' ? 'YES · ACTIVE' : item.status === 'withdrawn' ? 'WITHDRAWN' : 'NO · PRIVATE'}</span></div>
-            <p>Would you like to allow this MRI image and its associated analysis report to be used for medical research?</p>
+            <div className="portal-consent-record-header"><div><strong>{predictionLabel(item.predicted_class || 'Analysis')}</strong><small>Analysis ID: <code>{item.analysis_id}</code></small><small>Updated {item.updated_at ? new Date(item.updated_at).toLocaleString() : new Date(item.consent_timestamp).toLocaleString()} · consent version {item.consent_version}</small>{item.consent_date && <small>Permission given {new Date(item.consent_date).toLocaleString()}</small>}{item.withdrawal_date && <small>Permission withdrawn {new Date(item.withdrawal_date).toLocaleString()}</small>}<small>Research access: {item.research_sync_status === 'approved' ? 'Approved after de-identification review' : item.research_sync_status === 'pending_review' ? 'Private staging · awaiting de-identification review' : item.research_sync_status === 'waiting_for_analysis' ? 'Waiting for analysis to complete' : item.research_sync_status === 'withdrawn' ? 'Blocked after withdrawal' : item.research_sync_status === 'not_consented' ? 'Not shared' : item.research_sync_status || 'Not staged'}</small></div><span className={item.consent && item.status === 'active' ? 'portal-consent-pill active' : 'portal-consent-pill'}>{item.consent && item.status === 'active' ? 'YES · ACTIVE' : item.status === 'withdrawn' ? 'WITHDRAWN' : 'NO · PRIVATE'}</span></div>
+            <p>Allow this MRI image, its de-identified AI prediction/report summary, and basic image dimensions to be considered for medical research? Patient identity and the original patient PDF are never shared.</p>
             <div className="portal-consent-record-actions">{item.consent && item.status === 'active' ? <button className="portal-button secondary" type="button" disabled={workingId === item.analysis_id} onClick={() => setConsent(item, false)}>{workingId === item.analysis_id ? 'Saving…' : 'Withdraw permission'}</button> : <button className="portal-button primary" type="button" disabled={workingId === item.analysis_id} onClick={() => setConsent(item, true)}>{workingId === item.analysis_id ? 'Saving…' : 'Yes, I voluntarily consent'}</button>}<Link className="portal-text-link" to={`/patient/analysis-results/${item.analysis_id}`}>View analysis <ArrowRight size={14} /></Link></div>
             {item.history?.length > 0 && <details className="portal-consent-audit"><summary>Consent history</summary><ul>{item.history.map((entry, index) => <li key={`${entry.created_at}-${index}`}>{entry.event.replace('research_consent.', '')} · {new Date(entry.created_at).toLocaleString()}</li>)}</ul></details>}
           </article>)}</div>
         ) : <EmptyState icon={HeartHandshake} title="No analysis consent records yet" description="Each MRI upload creates its own private-by-default consent record. You can manage it here after analysis." action={<Link className="portal-text-link" to="/patient/upload-mri">Upload an MRI <ArrowRight size={15} /></Link>} />}
       </Panel>
-      <Panel title="How privacy is intended to work" description="The future backend must enforce each control; the UI alone cannot protect data.">
-        <div className="portal-privacy-grid"><div><ShieldCheck size={19} /><strong>Voluntary, specific choice</strong><p>Every image/report has a separate consent record, timestamp and version.</p></div><div><UserRound size={19} /><strong>De-identification first</strong><p>Direct identifiers and burned-in identifiers must be reviewed before a research copy is eligible.</p></div><div><LockKeyhole size={19} /><strong>Server-side access checks</strong><p>Withdrawal immediately excludes a record from the researcher query. It does not delete your patient record.</p></div></div>
+      <Panel title="How privacy is enforced" description="Research access is controlled by backend consent and verification checks.">
+        <div className="portal-privacy-grid"><div><ShieldCheck size={19} /><strong>Voluntary, specific choice</strong><p>Each MRI has its own consent date, version, withdrawal status, and permitted data categories.</p></div><div><UserRound size={19} /><strong>Verified de-identification</strong><p>Metadata is stripped during image re-encoding; possible identifying text in image pixels must still be reviewed before access.</p></div><div><LockKeyhole size={19} /><strong>Withdrawal blocks access</strong><p>Research case, image, and report access are removed immediately. Your original patient record remains available.</p></div></div>
       </Panel>
     </>
   );
@@ -1565,7 +1571,7 @@ function AccountPage({ pageId, role }) {
 
 function PatientAccountPage({ pageId }) {
   const isSettings = pageId === 'settings';
-  const { patientProfile, profileError, profileLoading, setPatientProfile } = useOutletContext();
+  const { patientProfile, profileError, profileLoading, setPatientProfile, logout } = useOutletContext();
   const navigate = useNavigate();
   const [data, setData] = useState(null);
   const [name, setName] = useState(null);
@@ -1703,8 +1709,7 @@ function PatientAccountPage({ pageId }) {
           new_password: passwords.new_password,
         }),
       });
-      sessionStorage.removeItem('medvision_token');
-      sessionStorage.removeItem('medvision_role');
+      clearAuthSession();
       navigate('/login?role=patient', { replace: true });
     } catch (requestError) {
       setError(requestError.message);
@@ -1722,19 +1727,6 @@ function PatientAccountPage({ pageId }) {
       setNotice(response.message);
     } catch (requestError) {
       setError(requestError.message);
-    }
-  }
-
-  async function logout() {
-    let logoutError = '';
-    try {
-      await apiRequest('/patient/logout', { method: 'POST' });
-    } catch (requestError) {
-      logoutError = requestError.message;
-    } finally {
-      sessionStorage.removeItem('medvision_token');
-      sessionStorage.removeItem('medvision_role');
-      navigate('/login?role=patient', { replace: true, state: { logoutError } });
     }
   }
 
