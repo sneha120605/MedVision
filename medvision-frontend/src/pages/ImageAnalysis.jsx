@@ -157,10 +157,10 @@ export default function ImageAnalysisPage() {
           {isPatientPortal && (
             <fieldset className="portal-research-consent">
               <legend><LockKeyhole size={17} /> Research permission for this MRI</legend>
-              <p>Would you like to allow this MRI image and its associated analysis report to be used for medical research?</p>
+              <p>Allow this MRI image, its AI prediction/report summary, and basic image dimensions to be considered for de-identified medical research?</p>
               <label><input type="radio" name="research-consent" checked={!researchConsent} onChange={() => setResearchConsent(false)} /> <strong>NO — Keep my MRI image and report private</strong> <span>(default)</span></label>
               <label><input type="radio" name="research-consent" checked={researchConsent} onChange={() => setResearchConsent(true)} /> <strong>YES — I voluntarily consent to research use</strong></label>
-              <div className="portal-inline-note"><ShieldCheck size={16} /><span>Research is optional and does not affect care. Researchers must not receive identifying information. MRI pixels can contain identifying text, so this prototype keeps every upload out of the research dataset until a verified image de-identification review is integrated. You can change or withdraw this permission later.</span></div>
+              <div className="portal-inline-note"><ShieldCheck size={16} /><span>Research is optional and does not affect care. Consent is off by default. A separate research copy is staged privately after analysis; it is not visible to researchers until a trusted review verifies de-identification, including any text burned into the image. Your original image and patient PDF are not changed. You can withdraw permission later.</span></div>
             </fieldset>
           )}
 
