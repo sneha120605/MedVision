@@ -13,8 +13,8 @@ import {
   KeyRound
 } from 'lucide-react';
 
-import { useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { useRef, useState } from 'react';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { apiRequest } from '../lib/api';
 
 export default function AuthPages({ mode }) {
@@ -27,13 +27,28 @@ export default function AuthPages({ mode }) {
   );
 
   const [loading, setLoading] = useState(false);
-  const [success, setSuccess] = useState('');
-  const [error, setError] = useState('');
+  const location = useLocation();
+  const [success, setSuccess] = useState(() => location.state?.notice || '');
+  const [error, setError] = useState(() => {
+    if (location.state?.accessDenied === 'researcher') {
+      return 'Researcher access is not yet enabled for this account. Please request Researcher access.';
+    }
+    if (location.state?.accessDenied === 'patient') {
+      return 'Patient access is not yet enabled for this account. Please request Patient access.';
+    }
+    return location.state?.loginError || location.state?.logoutError || '';
+  });
 
   // OTP verification states
-  const [otpStep, setOtpStep] = useState(false);
+  const [otpPurpose, setOtpPurpose] = useState(null);
   const [otp, setOtp] = useState('');
   const [pendingEmail, setPendingEmail] = useState('');
+  const [requestAccessAvailable, setRequestAccessAvailable] = useState(
+    () => location.state?.accessDenied === role,
+  );
+  const [roleRequestPending, setRoleRequestPending] = useState(false);
+  const [requestAccessLoading, setRequestAccessLoading] = useState(false);
+  const formRef = useRef(null);
 
   const navigate = useNavigate();
   const isRegister = mode === 'register';
@@ -41,6 +56,23 @@ export default function AuthPages({ mode }) {
   // ---------------------------------------
   // 1. REGISTRATION / LOGIN FORM SUBMISSION
   // ---------------------------------------
+
+  async function beginSelectedPortalLogin(email, password) {
+    const result = await apiRequest('/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password, active_portal: role }),
+    });
+    if (!result.otp_sent || result.active_portal !== role) {
+      throw new Error('The server did not confirm the selected portal. Please try again.');
+    }
+
+    setPendingEmail(result.email || email);
+    setOtp('');
+    setOtpPurpose('login');
+    setRequestAccessAvailable(false);
+    setRoleRequestPending(false);
+    setSuccess(`${role === 'researcher' ? 'Researcher' : 'Patient'} access is confirmed. A login OTP was sent to your email.`);
+  }
 
   async function handleSubmit(event) {
     event.preventDefault();
@@ -50,6 +82,8 @@ export default function AuthPages({ mode }) {
     setLoading(true);
     setError('');
     setSuccess('');
+    setRequestAccessAvailable(false);
+    setRoleRequestPending(false);
 
     const formData = new FormData(form);
 
@@ -57,6 +91,10 @@ export default function AuthPages({ mode }) {
       email: formData.get('email').trim(),
       password: formData.get('password')
     };
+
+    if (!isRegister) {
+      data.active_portal = role;
+    }
 
     // Add registration-specific information
     if (isRegister) {
@@ -81,9 +119,12 @@ export default function AuthPages({ mode }) {
 
       // Backend has sent OTP to the user's email
       if (result.otp_sent) {
+        if (!isRegister && result.active_portal !== role) {
+          throw new Error('The server did not confirm the selected portal. Please try again.');
+        }
         setPendingEmail(result.email || data.email);
         setOtp('');
-        setOtpStep(true);
+        setOtpPurpose(isRegister ? 'registration' : 'login');
 
         setSuccess(
           isRegister
@@ -99,11 +140,60 @@ export default function AuthPages({ mode }) {
       );
 
     } catch (err) {
-      setError(
-        err.message || 'Unable to connect to the server.'
-      );
+      if (isRegister && err.message === 'An account with this email already exists.') {
+        setError(`This email is already registered with MedVision. You can request ${role === 'researcher' ? 'Researcher' : 'Patient'} access using your existing account.`);
+        setRequestAccessAvailable(true);
+      } else if (!isRegister && err.message.includes(`${role === 'researcher' ? 'Researcher' : 'Patient'} access`)) {
+        setError(`${role === 'researcher' ? 'Researcher' : 'Patient'} access is not yet enabled for this account. Please request ${role === 'researcher' ? 'Researcher' : 'Patient'} access.`);
+        setRequestAccessAvailable(true);
+      } else {
+        setError(err.message || 'Unable to connect to the server.');
+      }
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function requestAdditionalRole() {
+    if (!formRef.current) return;
+    const formData = new FormData(formRef.current);
+    setRequestAccessLoading(true);
+    setError('');
+    setSuccess('');
+    try {
+      const request = await apiRequest('/role-access-requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: formData.get('email')?.toString().trim(),
+          password: formData.get('password')?.toString(),
+          requested_role: role,
+          research_institution: role === 'researcher'
+            ? formData.get('institution')?.toString().trim() || null
+            : null,
+        }),
+      });
+      setRequestAccessAvailable(false);
+      if (request.already_authorized) {
+        setRoleRequestPending(false);
+        await beginSelectedPortalLogin(
+          formData.get('email')?.toString().trim(),
+          formData.get('password')?.toString(),
+        );
+        return;
+      }
+      if (request.otp_sent) {
+        setPendingEmail(request.email);
+        setOtp('');
+        setOtpPurpose('role-request');
+        setSuccess('A verification code was sent to the email address on your existing account.');
+      } else {
+        setRoleRequestPending(request.request_status === 'pending' || request.request_status === 'reviewing');
+        setSuccess(request.message || 'Your portal access request is awaiting administrator review.');
+      }
+    } catch (requestError) {
+      setError(requestError.message || 'Unable to submit the portal access request.');
+    } finally {
+      setRequestAccessLoading(false);
     }
   }
 
@@ -120,29 +210,53 @@ async function handleVerifyOTP(event) {
   setSuccess('');
 
   try {
-    const endpoint = isRegister
-      ? '/verify-registration-otp'
-      : '/verify-login-otp';
+    const endpoint = otpPurpose === 'role-request'
+      ? '/role-access-requests/verify'
+      : otpPurpose === 'registration'
+        ? '/verify-registration-otp'
+        : '/verify-login-otp';
 
     const result = await apiRequest(endpoint, {
       method: 'POST',
       body: JSON.stringify({
         email: pendingEmail,
-        otp: otp
+        otp,
+        ...(otpPurpose === 'role-request'
+          ? { requested_role: role }
+          : { active_portal: role }),
       }),
     });
 
-    if (!result.role || !['patient', 'researcher'].includes(result.role)) {
-      throw new Error('Account role was not received from the server.');
+    if (otpPurpose === 'role-request') {
+      setOtpPurpose(null);
+      setOtp('');
+      setRequestAccessAvailable(false);
+      setRoleRequestPending(true);
+      setSuccess(result.admin_notification_sent === false
+        ? 'Your verified request is pending administrator approval. The admin email alert failed, but the request is saved for review. Your current access has not changed.'
+        : 'Your verified portal access request is pending administrator approval. Your current access has not changed.');
+      return;
     }
 
-    if (isRegister && !result.email_verified) {
+    const activePortal = result.active_portal || result.role;
+    const authorizedRoles = result.authorized_roles || [result.role];
+    if (!['patient', 'researcher'].includes(activePortal)
+      || !Array.isArray(authorizedRoles)
+      || !authorizedRoles.includes(activePortal)) {
+      throw new Error('Authorized account roles were not received from the server.');
+    }
+    if (activePortal !== role) {
+      throw new Error('The server did not confirm the selected portal. Please sign in again.');
+    }
+
+    const isRegistrationOtp = otpPurpose === 'registration';
+    if (isRegistrationOtp && !result.email_verified) {
       throw new Error('Email verification was unsuccessful.');
     }
 
     if (!result.access_token) {
       throw new Error(
-        isRegister
+        isRegistrationOtp
           ? 'Registration token was not received from the server.'
           : 'Login token was not received from the server.'
       );
@@ -150,17 +264,19 @@ async function handleVerifyOTP(event) {
 
     // Store token for both new and existing users
     sessionStorage.setItem('medvision_token', result.access_token);
-    sessionStorage.setItem('medvision_role', result.role);
+    sessionStorage.setItem('medvision_role', activePortal);
+    sessionStorage.setItem('medvision_active_portal', activePortal);
+    sessionStorage.setItem('medvision_authorized_roles', JSON.stringify(authorizedRoles));
 
     setSuccess(
-      isRegister
+      isRegistrationOtp
         ? 'Email verified! Your account has been created successfully.'
         : 'Login successful! Welcome to MedVision.'
     );
 
     // Redirect to the appropriate dashboard
     setTimeout(() => {
-      navigate(`/${result.role}`, { replace: true });
+      navigate(activePortal === 'researcher' ? '/researcher/dashboard' : '/patient/dashboard', { replace: true });
     }, 1500);
 
   } catch (err) {
@@ -178,11 +294,52 @@ async function handleVerifyOTP(event) {
   // ---------------------------------------
 
   function handleBackFromOTP() {
-    setOtpStep(false);
+    const wasRoleRequest = otpPurpose === 'role-request';
+    setOtpPurpose(null);
     setOtp('');
     setError('');
     setSuccess('');
     setPendingEmail('');
+    setRequestAccessAvailable(wasRoleRequest);
+  }
+
+  async function checkRoleAccessStatus() {
+    if (!formRef.current) return;
+    const formData = new FormData(formRef.current);
+    setRequestAccessLoading(true);
+    setError('');
+    try {
+      const request = await apiRequest('/role-access-requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: formData.get('email')?.toString().trim(),
+          password: formData.get('password')?.toString(),
+          requested_role: role,
+        }),
+      });
+      if (request.already_authorized) {
+        setRoleRequestPending(false);
+        await beginSelectedPortalLogin(
+          formData.get('email')?.toString().trim(),
+          formData.get('password')?.toString(),
+        );
+        return;
+      }
+      if (request.otp_sent) {
+        setPendingEmail(request.email);
+        setOtp('');
+        setOtpPurpose('role-request');
+        setRoleRequestPending(false);
+        setSuccess('Your request status could not be found. Verify your account again to submit a request.');
+        return;
+      }
+      setRoleRequestPending(request.request_status === 'pending' || request.request_status === 'reviewing');
+      setSuccess(request.message || 'Your request is pending administrator approval. Researcher access will be available after approval.');
+    } catch (requestError) {
+      setError(requestError.message || 'Unable to refresh the portal access status.');
+    } finally {
+      setRequestAccessLoading(false);
+    }
   }
 
   // ---------------------------------------
@@ -264,37 +421,43 @@ async function handleVerifyOTP(event) {
 
           {/* OTP VERIFICATION SCREEN */}
 
-          {otpStep ? (
+          {otpPurpose ? (
 
             <>
 
               <div className="auth-form-heading">
 
                 <div className="auth-story-icon">
-                  {isRegister
+                  {otpPurpose === 'registration'
                     ? <Mail size={25} />
                     : <KeyRound size={25} />
                   }
                 </div>
 
                 <p className="auth-eyebrow">
-                  {isRegister
+                  {otpPurpose === 'registration'
                     ? 'EMAIL VERIFICATION'
-                    : 'TWO-FACTOR AUTHENTICATION'
+                    : otpPurpose === 'role-request'
+                      ? 'VERIFY ACCESS REQUEST'
+                      : 'TWO-FACTOR AUTHENTICATION'
                   }
                 </p>
 
                 <h2>
-                  {isRegister
+                  {otpPurpose === 'registration'
                     ? 'Verify your email address'
-                    : 'Verify your login'
+                    : otpPurpose === 'role-request'
+                      ? `Verify your ${role} access request`
+                      : 'Verify your login'
                   }
                 </h2>
 
                 <p>
-                  {isRegister
+                  {otpPurpose === 'registration'
                     ? "We've sent a 6-digit verification code to your registered email address."
-                    : "We've sent a 6-digit security code to your registered email address. Enter it to complete login."
+                    : otpPurpose === 'role-request'
+                      ? "We've sent a 6-digit code to the email on your existing account. Verification submits a request; it does not grant access."
+                      : "We've sent a 6-digit security code to your registered email address. Enter it to complete login."
                   }
                 </p>
 
@@ -306,9 +469,11 @@ async function handleVerifyOTP(event) {
                <span>
   <strong>Check your inbox.</strong>
   {' '}
-  {isRegister
+  {otpPurpose === 'registration'
     ? 'Your registration OTP is valid for 5 minutes.'
-    : 'Your MFA code is valid for 5 minutes.'}
+    : otpPurpose === 'role-request'
+      ? 'Your access request code is valid for 5 minutes.'
+      : 'Your MFA code is valid for 5 minutes.'}
 </span>
               </div>
 
@@ -327,13 +492,17 @@ async function handleVerifyOTP(event) {
                 <form onSubmit={handleVerifyOTP}>
 
                   <label>
-                    {isRegister ? 'Enter 6-digit OTP' : 'Enter 6-digit MFA Code'}
+                    {otpPurpose === 'registration'
+                      ? 'Enter 6-digit OTP'
+                      : otpPurpose === 'role-request'
+                        ? 'Enter 6-digit verification code'
+                        : 'Enter 6-digit MFA Code'}
 
                     <input
                       type="text"
                       inputMode="numeric"
                       autoComplete="one-time-code"
-                      placeholder="Enter your MFA code"
+                      placeholder={otpPurpose === 'role-request' ? 'Enter your verification code' : 'Enter your MFA code'}
                       value={otp}
                       onChange={(event) => {
                         const value = event.target.value
@@ -367,11 +536,12 @@ async function handleVerifyOTP(event) {
                     disabled={loading || otp.length !== 6}
                   >
                     {loading
-  ? 'Verifying...'
-  : isRegister
-    ? 'Verify OTP'
-    : 'Verify MFA Code'
-}
+                      ? 'Verifying...'
+                      : otpPurpose === 'registration'
+                        ? 'Verify OTP'
+                        : otpPurpose === 'role-request'
+                          ? 'Verify access request'
+                          : 'Verify MFA Code'}
 
                     <ArrowRight size={17} />
                   </button>
@@ -391,9 +561,11 @@ async function handleVerifyOTP(event) {
                 >
                   <ArrowLeft size={16} />
 
-                  {isRegister
+                  {otpPurpose === 'registration'
                     ? 'Back to registration'
-                    : 'Back to login'
+                    : otpPurpose === 'role-request'
+                      ? 'Back to access request'
+                      : 'Back to login'
                   }
                 </button>
 
@@ -442,6 +614,8 @@ async function handleVerifyOTP(event) {
                     setRole('patient');
                     setError('');
                     setSuccess('');
+                    setRequestAccessAvailable(false);
+                    setRoleRequestPending(false);
                   }}
                 >
                   <UserRound size={18} />
@@ -459,6 +633,8 @@ async function handleVerifyOTP(event) {
                     setRole('researcher');
                     setError('');
                     setSuccess('');
+                    setRequestAccessAvailable(false);
+                    setRoleRequestPending(false);
                   }}
                 >
                   <Microscope size={18} />
@@ -492,6 +668,7 @@ async function handleVerifyOTP(event) {
               </div>
 
               <form
+                ref={formRef}
                 className="auth-form"
                 onSubmit={handleSubmit}
               >
@@ -585,6 +762,32 @@ async function handleVerifyOTP(event) {
                   <p className="auth-error" role="alert">
                     {error}
                   </p>
+                )}
+
+                {requestAccessAvailable && (
+                  <button
+                    className="auth-submit"
+                    type="button"
+                    onClick={requestAdditionalRole}
+                    disabled={requestAccessLoading}
+                  >
+                    {requestAccessLoading ? 'Verifying existing account…' : `Request ${role === 'researcher' ? 'Researcher' : 'Patient'} Access`}
+                    <ArrowRight size={17} />
+                  </button>
+                )}
+
+                {roleRequestPending && (
+                  <button
+                    className="auth-submit"
+                    type="button"
+                    onClick={checkRoleAccessStatus}
+                    disabled={requestAccessLoading}
+                  >
+                    {requestAccessLoading
+                      ? 'Checking access…'
+                      : `Check ${role === 'researcher' ? 'Researcher' : 'Patient'} access status`}
+                    <ArrowRight size={17} />
+                  </button>
                 )}
 
                 {/* SUCCESS */}
